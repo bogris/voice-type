@@ -80,6 +80,12 @@ struct SettingsTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("vt-settings-\(UUID()).json")
         try Data("{not json".utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
+        var safe = SettingsFile.load(from: url)
+        #expect(!safe.savesHistory && !safe.audioRecordingEnabled && !safe.drawOnScreenEnabled)
+        #expect(safe.transcription.provider == .whisper && safe.vocabularyWords.isEmpty)
+        safe.set("microphone_name", .string("Other"))
+        #expect(throws: CocoaError.self) { try safe.save() }
+        #expect(try Data(contentsOf: url) == Data("{not json".utf8))
         #expect(VoiceTypeSettings.load(from: url).vocabulary == VoiceTypeSettings.defaultVocabulary)
         #expect(VoiceTypeSettings.load(from: url.appendingPathExtension("missing")).corrections.pairs.count == 2)
     }

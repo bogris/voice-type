@@ -20,12 +20,20 @@ public enum WhisperEngineError: LocalizedError, CustomStringConvertible {
     public var errorDescription: String? { description }
 }
 
+/// Owned for the duration of whisper_full. C callbacks receive the same stable pointer.
+final class WhisperCancellation {
+    let check: () -> Bool
+    init(_ check: @escaping () -> Bool) { self.check = check }
+}
+
 /// whisper.cpp large-v3-turbo on Metal, decoding exactly as the benchmark's whispercpp-bench
 /// does, since that's the configuration the benchmark measured (its wcpp-q8-vocab key).
 ///
 /// Not thread-safe: one thread owns a context, which is also the plan for the app.
 public final class WhisperEngine: DictationEngine {
     private let context: OpaquePointer
+    public let isLocal = true
+    public let language: DictationLanguage
     public let threads: Int32
     public let loadMilliseconds: Double
 
@@ -34,7 +42,8 @@ public final class WhisperEngine: DictationEngine {
     /// needs flash attention off. Its text can differ slightly, so only its times are used.
     public let dtw: Bool
 
-    public init(modelPath: String, useGPU: Bool = true, threads: Int32 = 4, dtw: Bool = false) throws {
+    public init(modelPath: String, useGPU: Bool = true, threads: Int32 = 4, dtw: Bool = false, language: DictationLanguage = .english) throws {
+        self.language = language
         self.dtw = dtw
         guard FileManager.default.fileExists(atPath: modelPath) else {
             throw WhisperEngineError.modelMissing(modelPath)
@@ -105,8 +114,13 @@ public final class WhisperEngine: DictationEngine {
     /// one step and the final pass goes next. With no flag the parameters are exactly the
     /// benchmarked ones.
     public func transcribe(_ samples: [Float], options: TranscribeOptions, abort: AbortFlag?) throws -> Transcript {
+        try transcribe(samples, options: options, cancellation: abort.map { flag in WhisperCancellation { flag.isSet } })
+    }
+
+    func transcribe(_ samples: [Float], options: TranscribeOptions, cancellation: WhisperCancellation?) throws -> Transcript {
+        if cancellation?.check() == true { throw WhisperEngineError.aborted }
         // Matched to how voice-type calls mlx_whisper.transcribe, via whispercpp-bench:
-        // English, temperature 0 with fallback in steps of 0.2, timestamps on, nothing
+        // English by default, temperature 0 with fallback in steps of 0.2, timestamps on, nothing
         // carried over from earlier calls, suppress_blank and non-speech tokens, max initial
         // timestamp 1 s. whisper.cpp's repetition check is an entropy threshold rather than
         // mlx's compression ratio.
@@ -147,19 +161,19 @@ public final class WhisperEngine: DictationEngine {
         p.token_timestamps = options.wordTimings && !dtw
         p.max_len = 0
 
-        if let abort {
-            let flag = Unmanaged.passUnretained(abort).toOpaque()
+        if let cancellation {
+            let flag = Unmanaged.passUnretained(cancellation).toOpaque()
             p.abort_callback = { data in
-                Unmanaged<AbortFlag>.fromOpaque(data!).takeUnretainedValue().isSet
+                Unmanaged<WhisperCancellation>.fromOpaque(data!).takeUnretainedValue().check()
             }
             p.abort_callback_user_data = flag
             p.encoder_begin_callback = { _, _, data in
-                !Unmanaged<AbortFlag>.fromOpaque(data!).takeUnretainedValue().isSet
+                !Unmanaged<WhisperCancellation>.fromOpaque(data!).takeUnretainedValue().check()
             }
             p.encoder_begin_callback_user_data = flag
         }
 
-        let rc: Int32 = "en".withCString { language in
+        let rc: Int32 = language.whisperCode.withCString { language in
             p.language = language
             return options.promptTokens.withUnsafeBufferPointer { prompt in
                 p.prompt_tokens = prompt.isEmpty ? nil : prompt.baseAddress
@@ -169,9 +183,8 @@ public final class WhisperEngine: DictationEngine {
                 }
             }
         }
-        // The flag stays alive for the whole call: the caller holds it.
-        withExtendedLifetime(abort) {}
-        if abort?.isSet == true { throw WhisperEngineError.aborted }
+        withExtendedLifetime(cancellation) {}
+        if cancellation?.check() == true { throw WhisperEngineError.aborted }
         guard rc == 0 else { throw WhisperEngineError.decodeFailed(rc) }
 
         let eot = whisper_token_eot(context)

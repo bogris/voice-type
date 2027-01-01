@@ -21,6 +21,8 @@ public struct KeyboardShortcut: Sendable, Equatable {
     ]
     public var isValid: Bool {
         guard let key = Self.keys.first(where: { $0.code == keycode }) else { return false }
+        // Voice Type pastes with Command-V. Never intercept that or common editing commands.
+        if modifiers == Self.command && ["V", "C", "X", "A", "Z", "Q", "W", "F"].contains(key.title) { return false }
         // A bare letter or Space must never replace normal typing. Shift alone is typing too.
         return key.title.hasPrefix("F") && key.title.count > 1 || modifiers & (Self.command | Self.option | Self.control) != 0
     }

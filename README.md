@@ -1,41 +1,38 @@
-![header](docs/header.webp)
+# <img src="native/icons/voice-type-native.png" width="48" alt=""> Voice Type Native
 
-# <img src="native/icons/voice-type-native.png" width="24" alt=""> voice-type
+Hold a key to dictate on your Mac. Release it to paste into the text field you were using.
 
-Hold a key, talk, let go, and your words get typed wherever you are.
+**Whisper runs on your Mac by default.** Once you have the speech model, dictation works offline with no account. OpenAI is optional and requires a separate confirmation and your own API key.
 
-## What it is
+## Get started
 
-This is push-to-talk dictation for the Mac that runs entirely on your own machine, so no cloud and no subscription. Hold F12 or Right Control and talk, a little pill comes up at the bottom of the screen with a live preview, and when you let go the text is pasted wherever you're typing. Your clipboard gets put back afterwards.
-
-You can also draw on the screen while you talk. I spend a lot of my day reviewing UI with coding agents, and I got tired of stopping to take a screenshot, scribble an arrow on it, paste it and then start talking. So while the key is down a click leaves a ring, a straight drag an arrow, and anything else (a circle, a scribble) stays as you drew it, each with a number. When you let go, the text goes in with `[1]`, `[2]` and so on where you were talking, followed by a screenshot of each window you drew on.
-
-It's Mac only (Apple Silicon and macOS 26) and runs whisper.cpp with the large-v3-turbo model locally on the GPU, so a short clip is typed about a third of a second after you let go.
-
-The menu bar icon has a settings window (microphone, the words it should listen for, corrections and so on) and a history of everything you've dictated in the last 30 days, where you can search, copy, play the audio back, or fix what it got wrong. The audio is written to disk while you talk, so if the app ever crashes mid-dictation it transcribes what you said when it comes back and puts it in the history.
-
-## Get it
-
-You'll need Xcode 27. Then:
+This is a build from source for Apple Silicon Macs on macOS 26 or later. You need Xcode 27 and an Apple Development certificate. There is no notarized download yet.
 
 ```sh
-git clone https://github.com/mikecann/voice-type.git
+git clone https://github.com/bogris/voice-type.git
 cd voice-type
-native/scripts/build-app.sh
+native/scripts/build-app.sh --personal
 ```
 
-That builds Voice Type Native.app, signs it, installs it to `~/Applications`, puts the speech model in place (an 874 MB download the first time) and starts it from its own LaunchAgent, so it comes back at login and after a crash. The first time it opens its settings at the permissions it needs (Accessibility, Input Monitoring and the microphone), and macOS asks for Screen Recording the first time you draw.
+The installer builds and signs the app, installs it in your Applications folder, downloads and verifies the Whisper model (874 MB), and sets up launch at login. Reuse the same signing certificate when you update.
 
-The script signs with my Apple Development certificate, so change `IDENTITY` at the top of it to one of yours first (`security find-identity -v -p codesigning` lists them). It has to be a real certificate rather than an ad hoc signature, otherwise macOS forgets the app's permissions every time you rebuild it.
+1. In **Settings > Permissions**, grant Accessibility, Input Monitoring and Microphone.
+2. Click a text field and hold **F12** or **Right Control**. Speak, then release to paste. On a MacBook you may need Fn with F12.
+3. Use the waveform and cursor in the menu bar to pause, select a microphone, check the active provider or open History. Change the keys in **Settings > Shortcuts**.
 
-Run the same script after a change and it restarts the app into the new build once you're not in the middle of a dictation. `voice-type-native status` shows what it's up to.
+New installations detect the spoken language for each clip. If you mostly dictate in one language, choose **Română** or **English** in **Settings > Transcription** and apply the change.
 
-[native/README.md](native/README.md) has the rest: settings, the command line, the tests and how it all fits together.
+## Other ways to dictate
 
-The original Python version, which also ran on Windows, lives on in git history (last at commit 17e8220).
+- Hold **F11** to transcribe meeting playback. Choose one app or all system audio in General. Make sure everyone involved agrees to recording.
+- Enable **Draw on screen** to mark windows as you speak. Numbered screenshots follow your words when you release the key. Only this feature needs Screen Recording.
 
-## More tools
+## What stays on your Mac
 
-You can find my other tools at [mikerosoft.app](https://mikerosoft.app).
+History saves recent text. Turn off **Save new dictations in History** to stop saving new text and audio. Audio retention and drawing start off on a new installation. When enabled, audio is kept for 30 days and marked screenshots for 7 days. Crash recovery and retry need audio retention. When it is off, failed audio is lost. Fix It saves a labelled copy until you delete it. Use Delete on a row or Clear All History in the toolbar to remove text, audio and labelled copies. Screenshots expire separately.
 
-MIT licensed.
+If you enable OpenAI, the app sends each new microphone or meeting clip and vocabulary to OpenAI after release. History, crash recovery and Transcribe Again use local storage and local transcription. A saved key alone never enables uploads.
+
+The [Mac guide](native/README.md) covers upgrades, data, tests and the command line. The [iPhone project](ios/README.md) has its own setup.
+
+Based on [Mike Cann's Voice Type](https://github.com/mikecann/voice-type), licensed under the [MIT License](LICENSE).

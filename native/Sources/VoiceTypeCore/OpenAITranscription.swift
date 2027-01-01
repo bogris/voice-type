@@ -8,11 +8,13 @@ public protocol TranscriptionSocket: AnyObject {
 }
 
 public enum OpenAITranscriptionError: LocalizedError {
-    case missingKey, failed, timeout, invalidEvent
+    case consentRequired, missingKey, failed, timeout, invalidEvent, offline
     public var errorDescription: String? {
         switch self {
-        case .missingKey: return "Add an OpenAI API key in Settings > General."
+        case .consentRequired: return "OpenAI is off. Restart to use local dictation."
+        case .missingKey: return "Add an OpenAI API key in Settings > Transcription."
         case .failed: return "OpenAI transcription failed. Check your API key, account credits and model access."
+        case .offline: return "Can’t reach OpenAI. Check your connection or switch to Whisper."
         case .timeout: return "OpenAI transcription timed out. Check your internet connection."
         case .invalidEvent: return "OpenAI returned an invalid transcription event."
         }
@@ -25,11 +27,13 @@ public final class OpenAITranscriptionEngine: DictationEngine {
     public static let model = "gpt-live-transcribe"
     public var supportsPreviews: Bool { false }
     public var transcriptionEngineName: String { Self.model }
+    private let language: DictationLanguage
     private let apiKey: () throws -> String
     private let connect: (String) throws -> TranscriptionSocket
 
-    public init(apiKey: @escaping () throws -> String,
+    public init(language: DictationLanguage = .automatic, apiKey: @escaping () throws -> String,
                 connect: @escaping (String) throws -> TranscriptionSocket = { try OpenAIWebSocket(apiKey: $0) }) {
+        self.language = language
         self.apiKey = apiKey
         self.connect = connect
     }
@@ -43,9 +47,23 @@ public final class OpenAITranscriptionEngine: DictationEngine {
         guard !samples.isEmpty, samples.contains(where: { $0 != 0 }), abort?.isSet != true else { return Transcript(segments: []) }
         let key = try apiKey().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw OpenAITranscriptionError.missingKey }
+        do {
+            return try upload(samples, options: options, key: key)
+        } catch let error as URLError {
+            switch error.code {
+            case .timedOut: throw OpenAITranscriptionError.timeout
+            case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                throw OpenAITranscriptionError.offline
+            default: throw OpenAITranscriptionError.failed
+            }
+        }
+    }
+
+    private func upload(_ samples: [Float], options: TranscribeOptions, key: String) throws -> Transcript {
         let socket = try connect(key)
         defer { socket.close() }
         var transcription: [String: Any] = ["model": Self.model]
+        if !language.openAIHints.isEmpty { transcription["languages"] = language.openAIHints }
         let prompt = String(decoding: options.promptTokens.compactMap { UInt8(exactly: $0) }, as: UTF8.self)
         if !prompt.isEmpty { transcription["prompt"] = prompt }
         try socket.send(["type": "session.update", "session": ["type": "transcription", "audio": ["input": [
@@ -103,7 +121,7 @@ public final class OpenAIWebSocket: TranscriptionSocket {
     private let task: URLSessionWebSocketTask
     // Finish before the controller's minimum 30-second finalisation watchdog.
     private let deadline = Date(timeIntervalSinceNow: 20)
-    public init(apiKey: String) throws {
+    public init(language: DictationLanguage = .automatic, apiKey: String) throws {
         var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let configuration = URLSessionConfiguration.ephemeral

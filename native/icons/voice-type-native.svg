@@ -1,42 +1,47 @@
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="128" y1="64" x2="896" y2="960" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#17202B"/>
-      <stop offset="1" stop-color="#090C12"/>
+    <linearGradient id="base" x1="0.15" y1="0" x2="0.75" y2="1">
+      <stop stop-color="#35e4e6"/>
+      <stop offset=".42" stop-color="#0988f7"/>
+      <stop offset=".76" stop-color="#344be6"/>
+      <stop offset="1" stop-color="#3623ab"/>
     </linearGradient>
-    <linearGradient id="wave" x1="262" y1="0" x2="598" y2="0" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#36C6A9"/>
-      <stop offset="0.52" stop-color="#8A79F5"/>
-      <stop offset="1" stop-color="#F18A4B"/>
+    <radialGradient id="light" cx=".2" cy=".03" r=".92">
+      <stop stop-color="#a7fff5" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#06a4e9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".15" y2="1">
+      <stop stop-color="white" stop-opacity=".65"/>
+      <stop offset=".45" stop-color="#defdff" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#170881" stop-opacity=".6"/>
     </linearGradient>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="16" result="blur"/>
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    <linearGradient id="glass" x2=".3" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".8" stop-color="#f4ffff"/>
+      <stop offset="1" stop-color="#b8efff"/>
+    </linearGradient>
+    <filter id="shadow" x="-35%" y="-35%" width="170%" height="180%">
+      <feGaussianBlur stdDeviation="17"/>
     </filter>
-    <filter id="ink" x="-30%" y="-100%" width="160%" height="300%">
-      <feGaussianBlur stdDeviation="12" result="blur"/>
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
+    <path id="tile" d="M512 100C667 100 746 100 805 132C845 153 871 179 892 219C924 278 924 357 924 512S924 746 892 805C871 845 845 871 805 892C746 924 667 924 512 924S278 924 219 892C179 871 153 845 132 805C100 746 100 667 100 512S100 278 132 219C153 179 179 153 219 132C278 100 357 100 512 100Z"/>
+    <clipPath id="mask"><use href="#tile"/></clipPath>
+    <g id="mark">
+      <rect x="216" y="431" width="74" height="162" rx="37"/>
+      <rect x="328" y="291" width="74" height="442" rx="37"/>
+      <rect x="440" y="360" width="74" height="304" rx="37"/>
+      <rect x="552" y="445" width="74" height="134" rx="37"/>
+      <path d="M615 311Q615 276 650 276Q696 276 728 304Q760 276 806 276A35 35 0 0 1 806 346Q765 346 765 384V640Q765 678 806 678A35 35 0 0 1 806 748Q760 748 728 720Q696 748 650 748A35 35 0 0 1 650 678Q691 678 691 640V384Q691 346 650 346Q615 346 615 311Z"/>
+    </g>
   </defs>
-  <!-- The same dark tile as Meeting Archive and Token Stats. -->
-  <rect x="72" y="72" width="880" height="880" rx="214" fill="url(#bg)"/>
-  <rect x="73.5" y="73.5" width="877" height="877" rx="212.5" stroke="white" stroke-opacity=".12" stroke-width="3"/>
-  <!-- What you say, in Meeting Archive's waveform colours... -->
-  <g stroke="url(#wave)" stroke-width="48" stroke-linecap="round" filter="url(#glow)">
-    <path d="M262 452V572"/>
-    <path d="M346 372V652"/>
-    <path d="M430 312V712"/>
-    <path d="M514 392V632"/>
-    <path d="M598 462V562"/>
+  <use href="#tile" transform="translate(0 13)" fill="#061438" opacity=".27" filter="url(#shadow)"/>
+  <use href="#tile" fill="url(#base)"/>
+  <g clip-path="url(#mask)">
+    <use href="#tile" fill="url(#light)"/>
+    <path d="M48 584C340 805 607 249 977 437V975H48Z" fill="#3022cf" opacity=".16"/>
+    <path d="M43 682C381 855 692 343 954 575V970H43Z" fill="#16139e" opacity=".12"/>
+    <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="16"/>
+    <use href="#mark" transform="translate(-12 19)" fill="#08217f" opacity=".48" filter="url(#shadow)"/>
+    <use href="#mark" transform="translate(-12 5)" fill="#91ddff"/>
+    <use href="#mark" transform="translate(-12)" fill="url(#glass)"/>
   </g>
-  <!-- ...landing as typed text at the cursor. -->
-  <g stroke="white" stroke-width="34" stroke-linecap="round">
-    <path d="M722 310V714"/>
-    <path d="M668 310H776M668 714H776"/>
-  </g>
-  <!-- Token Stats' white corner strokes, framing it like a text field. -->
-  <path d="M194 264C194 226 225 195 263 195H357" stroke="white" stroke-opacity=".9" stroke-width="34" stroke-linecap="round"/>
-  <path d="M830 760C830 798 799 829 761 829H667" stroke="white" stroke-opacity=".9" stroke-width="34" stroke-linecap="round"/>
-  <!-- A hand-drawn underline in the screen ink's red, for drawing while you talk. -->
-  <path d="M246 798C326 781 446 773 552 781C586 784 610 787 626 774" stroke="#FF3B30" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" filter="url(#ink)"/>
 </svg>

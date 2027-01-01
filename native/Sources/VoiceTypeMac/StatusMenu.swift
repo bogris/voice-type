@@ -1,8 +1,47 @@
 import AppKit
 import VoiceTypeCore
 
-/// The menu bar item: what Voice Type is doing, the microphone, settings, history,
-/// permissions, the log, and Quit. Main thread only.
+/// A monochrome version of the app icon. Draw at menu size so neither the waveform
+/// nor the insertion point relies on downsampling the full colour artwork.
+enum StatusGlyph {
+    static func image(for state: MenuState, description: String) -> NSImage? {
+        let symbol: String
+        switch state {
+        case .ready:
+            let image = NSImage(size: NSSize(width: 19, height: 18), flipped: false) { _ in
+                NSColor.black.set()
+                for (i, height) in [5, 14, 9, 4].enumerated() {
+                    let rect = NSRect(x: CGFloat(i) * 3.5, y: 9 - CGFloat(height) / 2, width: 2.3, height: CGFloat(height))
+                    NSBezierPath(roundedRect: rect, xRadius: 1.15, yRadius: 1.15).fill()
+                }
+                let caret = NSBezierPath()
+                caret.lineWidth = 2
+                caret.lineCapStyle = .round
+                caret.move(to: NSPoint(x: 16, y: 2))
+                caret.line(to: NSPoint(x: 16, y: 16))
+                for y: CGFloat in [2, 16] {
+                    caret.move(to: NSPoint(x: 14, y: y))
+                    caret.line(to: NSPoint(x: 18, y: y))
+                }
+                caret.stroke()
+                return true
+            }
+            image.isTemplate = true
+            image.accessibilityDescription = description
+            return image
+        case .paused: symbol = "pause.circle"
+        case .blocked: symbol = "lock.fill"
+        case .recording: symbol = "record.circle.fill"
+        case .transcribing: symbol = "ellipsis.circle"
+        case .attention: symbol = "exclamationmark.triangle"
+        case .starting: symbol = "hourglass"
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        image?.isTemplate = true
+        return image
+    }
+}
+
 final class StatusMenu: NSObject, NSMenuDelegate {
     struct Actions {
         var chooseMicrophone: (String) -> Void
@@ -10,21 +49,24 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         var showPermissions: () -> Void
         var showSettings: () -> Void
         var showHistory: () -> Void
-        var openLog: () -> Void
+        var showTranscription: () -> Void
+        var showShortcuts: () -> Void
         var tryAgain: () -> Void
         var quit: () -> Void
     }
 
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let actions: Actions
     private let catalog: AudioDeviceCatalog
+    private let engine: TranscriptionConfiguration
     private var status = NativeStatus(pid: getpid(), state: "starting")
-    /// Dictations recovered after a crash that haven't been looked at in History yet.
+    var shortcuts = SettingsFile.load().shortcuts
     var recovered = 0
 
-    init(actions: Actions, catalog: AudioDeviceCatalog) {
+    init(actions: Actions, catalog: AudioDeviceCatalog, engine: TranscriptionConfiguration) {
         self.actions = actions
         self.catalog = catalog
+        self.engine = engine
         super.init()
         let menu = NSMenu()
         menu.delegate = self
@@ -35,18 +77,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     func update(_ status: NativeStatus) {
         self.status = status
-        let symbol: String
-        switch status.state {
-        case "recording": symbol = "mic.fill"
-        case "finalising": symbol = "ellipsis.circle"
-        case "idle": symbol = !status.enabled ? "mic.slash" : status.keysBlockedBy != nil ? "lock" : "mic"
-        case "waiting_for_lock": symbol = "mic.slash"
-        case "waiting_for_permission", "waiting_for_microphone", "needs_model", "needs_attention": symbol = "exclamationmark.triangle"
-        default: symbol = "hourglass"
-        }
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Voice Type Native: \(Self.describe(status))")
-        item.button?.image?.isTemplate = true
-        item.button?.toolTip = "Voice Type Native: \(Self.describe(status))"
+        let description = "Voice Type Native · \(Self.describe(status)) · \(engine.title)"
+        let state = MenuState(status)
+        item.button?.image = StatusGlyph.image(for: state, description: description)
+        item.button?.contentTintColor = state == .recording ? .systemRed : nil
+        item.button?.setAccessibilityLabel(description)
+        item.button?.toolTip = description
     }
 
     static func describe(_ status: NativeStatus) -> String {
@@ -54,73 +90,57 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         case "idle": return !status.enabled ? "Paused" : status.keysBlockedBy ?? "Ready"
         case "recording": return "Recording"
         case "finalising": return "Transcribing"
-        case "waiting_for_lock": return "Another copy of Voice Type Native is running"
+        case "waiting_for_lock": return "Another copy is running"
         case "waiting_for_microphone": return "Microphone permission needed"
-        case "waiting_for_permission": return "Needs Accessibility and Input Monitoring"
-        case "needs_model": return "Speech model missing"
+        case "waiting_for_permission": return "Check keyboard permissions"
+        case "needs_model": return "Speech model missing or incomplete"
         case "stopping": return "Stopping"
-        case "retrying": return "Restarted after problems; trying again soon"
+        case "retrying": return "Trying again soon"
         case "needs_attention": return "Stopped after repeated problems"
-        default: return status.message.isEmpty ? "Starting" : status.message.replacingOccurrences(of: "\n", with: " ")
+        default: return status.message.isEmpty ? "Starting" : MenuText.compact(status.message)
         }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let state = NSMenuItem(title: MenuText.compact(Self.describe(status)), action: nil, keyEquivalent: "")
-        state.toolTip = Self.describe(status)
-        state.isEnabled = false
-        menu.addItem(state)
-        if ["retrying", "needs_attention"].contains(status.state) && !status.message.isEmpty {
-            // What went wrong, and that F12 and Right Control work as normal keys meanwhile.
-            for line in [status.message, "Your shortcut keys work normally until then."] {
-                let info = NSMenuItem(title: MenuText.compact(line), action: nil, keyEquivalent: "")
-                info.toolTip = line
-                info.isEnabled = false
-                menu.addItem(info)
-            }
-            let retry = NSMenuItem(title: "Try Again", action: #selector(tryAgain), keyEquivalent: "")
-            retry.target = self
-            menu.addItem(retry)
+        @discardableResult
+        func add(_ title: String, _ symbol: String, _ action: Selector, key: String = "", subtitle: String? = nil) -> NSMenuItem {
+            let row = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            row.target = self
+            row.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            row.subtitle = subtitle.map(MenuText.compact)
+            menu.addItem(row)
+            return row
         }
-        if status.state == "idle" && status.enabled && status.keysBlockedBy != nil {
-            // macOS Secure Input: the tap sees nothing until the app lets go, so say what to do.
-            // Usually a focused password box, but a terminal's Secure Keyboard Entry holds it
-            // at any prompt, and clicking around in the terminal doesn't let go.
-            for line in ["Your shortcut keys go to that app until it lets go.",
-                         "Usually a password box: click out of it or close the tab.",
-                         "In a terminal, turn off Secure Keyboard Entry in its menu."] {
-                let info = NSMenuItem(title: MenuText.compact(line), action: nil, keyEquivalent: "")
-                info.toolTip = line
-                info.isEnabled = false
-                menu.addItem(info)
-            }
-        }
-        if recovered > 0 {
-            let item = NSMenuItem(title: recovered == 1 ? "Recovered a Dictation..." : "Recovered \(recovered) Dictations...",
-                                  action: #selector(showHistory), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-        }
-        if let last = status.lastDictation {
-            let note = last.landed == false ? ", left on the clipboard" : ""
-            let info = NSMenuItem(title: "Last: \(last.words) word\(last.words == 1 ? "" : "s") (\(last.status))\(note)", action: nil, keyEquivalent: "")
-            info.isEnabled = false
-            menu.addItem(info)
-        }
-        menu.addItem(.separator())
 
-        // Without the lock this copy has no controller to take a microphone or a pause.
+        menu.addItem(.sectionHeader(title: "Voice Type Native · " + MenuText.compact(Self.describe(status))))
+        if ["retrying", "needs_attention"].contains(status.state) {
+            add("Try Again", "arrow.clockwise", #selector(tryAgain), subtitle: status.message).toolTip = status.message
+        }
+        if MenuState(status) == .blocked {
+            let reason = NSMenuItem(title: "Secure Input is on", action: nil, keyEquivalent: "")
+            reason.subtitle = "Leave the password field or disable Secure Keyboard Entry."
+            reason.isEnabled = false
+            menu.addItem(reason)
+        }
+        if status.state.hasPrefix("waiting_for_") && status.state != "waiting_for_lock" {
+            add("Review Permissions…", "lock.shield", #selector(showPermissions))
+        }
         if status.state != "waiting_for_lock" {
-            let microphones = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+            add(status.enabled ? "Pause Dictation" : "Resume Dictation",
+                status.enabled ? "pause.fill" : "play.fill", #selector(toggleEnabled))
+                .isEnabled = ["idle", "recording", "finalising"].contains(status.state)
+            add(engine.title, engine.provider == .openai ? "cloud" : "desktopcomputer",
+                #selector(showTranscription), subtitle: status.state == "needs_model" ? "Restore the local model…" : engine.language.title)
+            menu.addItem(.separator())
+            let microphones = add("Microphone", "mic", #selector(showSettings), subtitle: status.microphone.isEmpty ? "System Default" : status.microphone)
             let submenu = NSMenu()
             let chosen = status.preferredMicrophone
-            var names = [""] + catalog.inputDevices().map(\.name)
-            if !chosen.isEmpty && !names.contains(where: { $0.caseInsensitiveCompare(chosen) == .orderedSame }) { names.append(chosen) }
+            let live = catalog.inputDevices().map(\.name)
             var seen = Set<String>()
-            for name in names where seen.insert(name.lowercased()).inserted {
-                let live = name.isEmpty || catalog.inputDevices().contains { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-                let title = name.isEmpty ? "System Default" : live ? name : "\(name) (unavailable)"
+            for name in [""] + live + [chosen] where seen.insert(name.lowercased()).inserted {
+                let present = name.isEmpty || live.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+                let title = name.isEmpty ? "System Default" : present ? name : "\(name) (unavailable)"
                 let entry = NSMenuItem(title: title, action: #selector(chooseMicrophone(_:)), keyEquivalent: "")
                 entry.target = self
                 entry.representedObject = name
@@ -128,41 +148,27 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 submenu.addItem(entry)
             }
             microphones.submenu = submenu
-            menu.addItem(microphones)
-
-            let enabled = NSMenuItem(title: "Dictation On", action: #selector(toggleEnabled(_:)), keyEquivalent: "")
-            enabled.target = self
-            enabled.state = status.enabled ? .on : .off
-            menu.addItem(enabled)
+            add("Shortcuts…", "keyboard", #selector(showShortcuts),
+                subtitle: "Voice  \(shortcuts.microphoneTitle)   ·   Meeting  \(shortcuts.meeting.title)")
         }
-
-        let history = NSMenuItem(title: "History...", action: #selector(showHistory), keyEquivalent: "y")
-        history.target = self
-        menu.addItem(history)
-        let settings = NSMenuItem(title: "Settings...", action: #selector(showSettings), keyEquivalent: ",")
-        settings.target = self
-        menu.addItem(settings)
-        let missing = Permission.missing.filter(\.isRequired)
-        if !missing.isEmpty {
-            let permissions = NSMenuItem(title: "Permissions (\(missing.count) missing)...", action: #selector(showPermissions), keyEquivalent: "")
-            permissions.target = self
-            menu.addItem(permissions)
-        }
-        let log = NSMenuItem(title: "Open Log", action: #selector(openLog), keyEquivalent: "")
-        log.target = self
-        menu.addItem(log)
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit Voice Type Native", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
+        if status.lastDictation?.status == "transcription_error" {
+            add("Last Dictation Failed", "exclamationmark.circle", #selector(showTranscription), subtitle: "Review transcription settings…")
+        }
+        let last = recovered > 0 ? "\(recovered) recovered" : status.lastDictation.map(MenuText.last)
+        add("History…", "clock.arrow.circlepath", #selector(showHistory), key: "y", subtitle: last)
+        add("Settings…", "gearshape", #selector(showSettings), key: ",")
+        menu.addItem(.separator())
+        add("Quit Voice Type Native", "power", #selector(quit), key: "q")
     }
 
     @objc private func chooseMicrophone(_ sender: NSMenuItem) { actions.chooseMicrophone(sender.representedObject as? String ?? "") }
-    @objc private func toggleEnabled(_ sender: NSMenuItem) { actions.setEnabled(sender.state != .on) }
+    @objc private func toggleEnabled() { actions.setEnabled(!status.enabled) }
     @objc private func showPermissions() { actions.showPermissions() }
     @objc private func showSettings() { actions.showSettings() }
     @objc private func showHistory() { actions.showHistory() }
-    @objc private func openLog() { actions.openLog() }
+    @objc private func showTranscription() { actions.showTranscription() }
+    @objc private func showShortcuts() { actions.showShortcuts() }
     @objc private func tryAgain() { actions.tryAgain() }
     @objc private func quit() { actions.quit() }
 }

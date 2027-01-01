@@ -139,6 +139,15 @@ struct DrawFinaliseTests {
         #expect(f.logs.contains("Mark(s) [1] have no screenshot to paste."))
     }
 
+    @Test func errorsWithMarksStillExplainTheFailure() throws {
+        let f = try FinaliseHarness()
+        f.h.engine.fail = true
+        f.finish(f.marks())
+        #expect(f.h.pill.last?.hasPrefix("error:") == true)
+        #expect(f.h.paster.sequences.count == 1)
+        #expect(f.h.pill.last?.contains("History") == true)
+    }
+
     @Test func marksButNoWordsPastesJustTheImages() throws {
         let f = try FinaliseHarness(transcript: "")
         f.finish(f.marks())
@@ -185,7 +194,7 @@ struct DrawFinaliseTests {
         let quiet = (0..<8_000).map { $0 % 2 == 0 ? Float(0.001) : -0.001 }
         f.finish(nil, samples: quiet)
         #expect(f.recording?["timings"] == nil)
-        #expect(f.h.pill.calls.last == "hide")
+        #expect(f.h.pill.last?.contains("quiet") == true)
     }
 
     @Test func aFlatlineCaptureKeepsTheScreenshotsButPastesNothing() throws {

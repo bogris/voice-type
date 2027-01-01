@@ -250,6 +250,11 @@ struct TranscriptionHistoryTests {
         try history.append("boundary", mode: "final_only", createdAt: "2026-07-05T10:00:00+00:00")
         try history.append("recent", mode: "final_only", createdAt: "2026-08-04T09:00:00+00:00")
         #expect(try history.load().map(\.text) == ["recent", "boundary"])
+        // No subsequent dictation or read. The maintenance pass must remove expired text on disk.
+        let later = TranscriptionHistory(url: history.url, clock: { now.addingTimeInterval(1) })
+        try later.prune()
+        let raw = try String(contentsOf: history.url, encoding: .utf8)
+        #expect(raw.contains("recent") && !raw.contains("boundary"))
     }
 
     @Test func duplicatesAreIgnoredByLocalSecond() throws {

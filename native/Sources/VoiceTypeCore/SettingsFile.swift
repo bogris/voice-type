@@ -10,6 +10,7 @@ import Foundation
 public struct SettingsFile: Sendable {
     public var url: URL
     public private(set) var json: JSONValue
+    public private(set) var isUnreadable = false
 
     public static let nativeKey = "native"
 
@@ -21,11 +22,21 @@ public struct SettingsFile: Sendable {
         self.json = json
     }
 
-    /// A missing or unreadable file reads as empty, as in Python, which logs and carries on.
+    /// Keep legacy defaults for valid older documents. If a document is unreadable,
+    /// never silently turn history, drawing, personal vocabulary or cloud access on.
     public static func load(from url: URL = VoiceTypePaths.settingsFile) -> SettingsFile {
-        let json = (try? Data(contentsOf: url)).flatMap { try? OrderedJSONParser.parse($0) }
-        if case .object? = json { return SettingsFile(url: url, json: json!) }
-        return SettingsFile(url: url, json: .object([]))
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        if exists, let data = try? Data(contentsOf: url), let json = try? OrderedJSONParser.parse(data),
+           case .object = json { return SettingsFile(url: url, json: json) }
+        var file = SettingsFile(url: url, json: .object([
+            ("microphone_name", .string("")), ("vocabulary", .array([])), ("corrections", .object([])),
+            ("draw_on_screen_enabled", .bool(false)), ("native", .object([("language", .string("auto"))]))
+        ]))
+        if exists {
+            file.isUnreadable = true
+            file.setNative("save_history", .bool(false))
+        }
+        return file
     }
 
     public var dictation: VoiceTypeSettings { VoiceTypeSettings.parse(json) }
@@ -36,8 +47,10 @@ public struct SettingsFile: Sendable {
         return PythonText.strip(value.stringValue ?? "")
     }
 
-    /// Off unless set, as in Python's setdefault.
-    public var audioRecordingEnabled: Bool { json["audio_recording_enabled"]?.isTruthy ?? false }
+    /// Turning history off suppresses both places a transcript can be saved, including
+    /// the recording archive and its crash-recovery spool.
+    public var savesHistory: Bool { native("save_history") != .bool(false) }
+    public var audioRecordingEnabled: Bool { savesHistory && (json["audio_recording_enabled"]?.isTruthy ?? false) }
 
     /// Drawing on screen while the key is held. On unless set.
     public var drawOnScreenEnabled: Bool { json["draw_on_screen_enabled"]?.isTruthy ?? true }
@@ -162,6 +175,8 @@ public struct SettingsFile: Sendable {
     public var serialized: Data { Data(PythonJSON.dumps(json, indent: 2, ensureASCII: true).utf8) }
 
     public func save(pid: Int32 = getpid()) throws {
+        // An edit to the safe fallback must never overwrite a damaged or unreadable document.
+        guard !isUnreadable else { throw CocoaError(.fileReadCorruptFile) }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temporary = "\(url.path).\(pid).tmp"
         let fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0o644)

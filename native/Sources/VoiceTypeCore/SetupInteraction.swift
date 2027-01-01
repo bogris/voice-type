@@ -25,14 +25,9 @@ public struct ShortcutRecording {
 
 /// Avoid opening AUHAL while the OS is still waiting for microphone permission.
 public struct MicrophonePermissionGate {
-    public enum Action: Equatable { case start, request, wait }
-    private var requested = false
+    public enum Action: Equatable { case start, wait }
     public init() {}
-    public mutating func next(state: String) -> Action {
-        if state == "allowed" { return .start }
-        if state == "not_asked" && !requested { requested = true; return .request }
-        return .wait
-    }
+    public func next(state: String) -> Action { state == "allowed" ? .start : .wait }
 }
 
 public enum MenuText {
@@ -41,4 +36,38 @@ public enum MenuText {
         let line = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return line.count > 64 ? String(line.prefix(63)) + "…" : line
     }
+}
+
+public enum MenuState: Sendable {
+    case ready, paused, blocked, recording, transcribing, attention, starting
+
+    public init(_ status: NativeStatus) {
+        switch status.state {
+        case "idle": self = !status.enabled ? .paused : status.keysBlockedBy == nil ? .ready : .blocked
+        case "recording": self = .recording
+        case "finalising": self = .transcribing
+        case "waiting_for_lock", "waiting_for_permission", "waiting_for_microphone",
+             "needs_model", "needs_attention", "retrying": self = .attention
+        default: self = .starting
+        }
+    }
+}
+
+public extension MenuText {
+    static func last(_ last: NativeStatus.LastDictation) -> String {
+        switch last.status {
+        case "transcription_error": return "Transcription failed"
+        case "finalization_error": return "Couldn’t finish dictation"
+        case "flatline_capture": return "No audio received"
+        case "skipped_low_level": return "Audio too quiet"
+        case "completed":
+            let count = "\(last.words) word\(last.words == 1 ? "" : "s")"
+            return last.landed == false ? count + " on clipboard" : count
+        default: return "No speech detected"
+        }
+    }
+}
+
+public extension ShortcutConfiguration {
+    var microphoneTitle: String { microphone.title + (rightControl ? " or Right Control" : "") }
 }

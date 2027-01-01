@@ -300,7 +300,7 @@ struct DrawingWatchdogRaceTests {
             session.keyReleased()
         }
         stop.set()
-        watching.wait()
+        #expect(watching.wait(timeout: .now() + 10) == .success)
         #expect(ended == 0)
     }
 

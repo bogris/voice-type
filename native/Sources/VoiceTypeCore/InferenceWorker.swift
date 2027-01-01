@@ -2,6 +2,7 @@ import Foundation
 
 /// A speech engine the app can drive: whisper.cpp, or a fake in the tests.
 public protocol DictationEngine: SpeechEngine {
+    var isLocal: Bool { get }
     var supportsPreviews: Bool { get }
     var transcriptionEngineName: String { get }
     /// Like transcribe(_:options:), but stops early (best effort, between encoder and decoder
@@ -12,6 +13,7 @@ public protocol DictationEngine: SpeechEngine {
 }
 
 public extension DictationEngine {
+    var isLocal: Bool { false }
     var supportsPreviews: Bool { true }
     var transcriptionEngineName: String { Finaliser.engineName }
 }
@@ -33,6 +35,7 @@ public final class InferenceWorker: @unchecked Sendable {
         var completion: (Transcript?) -> Void
     }
 
+    private let inferenceQoS: QualityOfService
     private let makeEngine: () throws -> DictationEngine
     /// A second whisper.cpp context for screen marks' word timings (see startWordTimings).
     private let makeTimingEngine: (() throws -> DictationEngine)?
@@ -71,8 +74,9 @@ public final class InferenceWorker: @unchecked Sendable {
     private let idleTimer: (@Sendable (Double, @escaping @Sendable () -> Void) -> Void)?
 
     public init(makeEngine: @escaping () throws -> DictationEngine, makeTimingEngine: (() throws -> DictationEngine)? = nil,
-                timingIdleSeconds: Double = 300, idleTimer: (@Sendable (Double, @escaping @Sendable () -> Void) -> Void)? = nil,
+                inferenceQoS: QualityOfService = .userInitiated, timingIdleSeconds: Double = 300, idleTimer: (@Sendable (Double, @escaping @Sendable () -> Void) -> Void)? = nil,
                 log: @escaping (String) -> Void = { _ in }) {
+        self.inferenceQoS = inferenceQoS
         self.makeEngine = makeEngine
         self.makeTimingEngine = makeTimingEngine
         self.timingIdleSeconds = timingIdleSeconds
@@ -93,6 +97,8 @@ public final class InferenceWorker: @unchecked Sendable {
         return loaded
     }
 
+    public var supportsPreviews: Bool { condition.withLock { engine?.supportsPreviews == true } }
+
     public var modelState: ModelState { condition.withLock { state } }
 
     /// Whether the word timing engine is loaded right now, without waiting for its thread.
@@ -104,7 +110,7 @@ public final class InferenceWorker: @unchecked Sendable {
             if thread == nil {
                 let t = Thread { [weak self] in self?.loop() }
                 t.name = "voice-type-inference"
-                t.qualityOfService = .userInitiated
+                t.qualityOfService = inferenceQoS
                 // whisper.cpp's Metal setup wants more than the default 512 KB.
                 t.stackSize = 8 << 20
                 thread = t
@@ -116,6 +122,7 @@ public final class InferenceWorker: @unchecked Sendable {
             do {
                 let loaded = try makeEngine()
                 condition.withLock {
+                    promptCache = nil
                     engine = loaded
                     state = .ready
                 }
@@ -147,16 +154,16 @@ public final class InferenceWorker: @unchecked Sendable {
     /// Asks for a preview of `samples`. A newer request replaces one that hasn't started.
     /// `completion` gets nil when the preview was dropped or aborted.
     public func preview(_ samples: [Float], prompt: String?, completion: @escaping (Transcript?) -> Void) {
-        condition.withLock {
-            guard !finalRequested, engine?.supportsPreviews != false else {
-                completion(nil)
-                return
-            }
-            preview?.completion(nil)
-            preview = Preview(samples: samples, completion: { completion($0) })
+        let dropped = condition.withLock { () -> ((Transcript?) -> Void)? in
+            guard !finalRequested, engine?.supportsPreviews != false else { return completion }
+            let previous = preview?.completion
+            preview = Preview(samples: samples, completion: completion)
             promptForPreview = prompt
             condition.signal()
+            return previous
         }
+        // A callback may query the worker again. Never call it under the condition.
+        dropped?(nil)
     }
 
     private var promptForPreview: String?
@@ -282,7 +289,7 @@ public final class InferenceWorker: @unchecked Sendable {
             if timingThread == nil {
                 let t = Thread { [weak self] in self?.timingLoop() }
                 t.name = "voice-type-word-timing"
-                t.qualityOfService = .userInitiated
+                t.qualityOfService = .background
                 t.stackSize = 8 << 20
                 timingThread = t
                 t.start()
@@ -319,12 +326,14 @@ public final class InferenceWorker: @unchecked Sendable {
     /// Key-up: drop the waiting preview, abort the running one, and take no more until
     /// `endFinal`, so the final pass only ever waits for one encoder step.
     public func beginFinal() {
-        condition.withLock {
+        let dropped = condition.withLock {
             finalRequested = true
-            preview?.completion(nil)
+            let previous = preview
             preview = nil
             runningPreview?.set()
+            return previous
         }
+        dropped?.completion(nil)
     }
 
     public func endFinal() {

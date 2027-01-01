@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 
 /// Credentials never enter settings.json, recording metadata or logs.
 enum OpenAIKeychain {
@@ -14,7 +15,9 @@ enum OpenAIKeychain {
         var attributes = query
         attributes[kSecReturnAttributes as String] = true
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
-        attributes[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        attributes[kSecUseAuthenticationContext as String] = context
         var item: CFTypeRef?
         switch SecItemCopyMatching(attributes as CFDictionary, &item) {
         case errSecSuccess: return true

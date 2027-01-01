@@ -55,7 +55,37 @@ struct DictationControllerStartupTests {
         #expect(h.phase == .needsModel)
         #expect(h.restarts.isEmpty)
         h.press()
-        #expect(h.pill.last == "processing:Speech model missing")
+        #expect(h.pill.last?.hasPrefix("error:Speech model missing") == true)
+    }
+
+    @Test func localModelChecksTheFileBeforeStartingWhisper() throws {
+        let dir = try temporaryDirectory("model")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("model.bin")
+        #expect(!LocalWhisperModel.isAvailable(at: url))
+        #expect(!LocalWhisperModel.isAvailable(at: dir))
+        try Data("lmgg".utf8).write(to: url)
+        #expect(!LocalWhisperModel.isAvailable(at: url))
+        #expect(LocalWhisperModel.isAvailable(at: url, expectedSize: 4))
+        try Data("html".utf8).write(to: url)
+        #expect(!LocalWhisperModel.isAvailable(at: url, expectedSize: 4))
+    }
+
+    @Test func restoringLocalModelRetriesOnlyOnceAndWaitsForLoad() throws {
+        let h = try ControllerHarness()
+        h.transcriber.loadResult = .failure(ModelFileMissing(path: "/x"))
+        h.startAndBecomeReady()
+        h.executor.advance(4)
+        #expect(h.watchdogs.count == 1)
+        h.transcriber.loadResult = nil
+        h.modelAvailable = true
+        h.executor.advance(6)
+        #expect(h.phase == .starting)
+        #expect(h.watchdogs.count == 2)
+        h.transcriber.completeLoad()
+        h.executor.drain()
+        #expect(h.phase == .idle)
+        #expect(h.restarts.isEmpty)
     }
 
     @Test func aFailedModelLoadRestarts() throws {
@@ -137,12 +167,12 @@ struct DictationControllerDictationTests {
         #expect(h.pill.last == "paste_failed:AXButton")
     }
 
-    @Test func aPasteErrorHidesThePillAndRecordsIt() throws {
+    @Test func aPasteErrorExplainsAndRecordsIt() throws {
         let h = try ControllerHarness()
         h.startAndBecomeReady()
         h.paster.throwError = true
         h.dictate(ControllerHarness.speech(seconds: 1))
-        #expect(h.pill.last == "hide")
+        #expect(h.pill.last?.hasPrefix("error:") == true)
         #expect(h.recordingEntries().first?["status"] == .string("finalization_error"))
         #expect(h.phase == .idle)
     }
@@ -156,7 +186,28 @@ struct DictationControllerDictationTests {
         #expect(entry["status"] == .string("transcription_error"))
         #expect(entry["error"] == .string("whisper failed"))
         #expect(h.paster.pasted.isEmpty)
-        #expect(h.pill.last == "hide")
+        #expect(h.pill.last?.hasPrefix("error:") == true)
+    }
+
+    @Test func failedDictationWithoutRetentionExplicitlyReportsLoss() throws {
+        let h = try ControllerHarness(settings: .object([("audio_recording_enabled", .bool(false))]))
+        h.startAndBecomeReady()
+        h.engine.fail = true
+        h.dictate(ControllerHarness.speech(seconds: 1))
+        #expect(h.pill.last?.contains("Audio not saved") == true)
+        #expect(h.recordingEntries().isEmpty)
+    }
+
+    @Test func historyOffSkipsTextAndAudioEvenWithOlderAudioPreference() throws {
+        let h = try ControllerHarness(settings: .object([
+            ("audio_recording_enabled", .bool(true)), ("native", .object([("save_history", .bool(false))]))
+        ]))
+        h.startAndBecomeReady()
+        h.dictate(ControllerHarness.speech(seconds: 1))
+        #expect(h.recordingEntries().isEmpty)
+        #expect(try h.history.load().isEmpty)
+        #expect(h.paster.pasted.count == 1)
+        #expect(!h.logs.contains { $0.contains("Port it to CUDA") })
     }
 
     @Test func recordingOffStillTypesAndRemembers() throws {
@@ -165,6 +216,7 @@ struct DictationControllerDictationTests {
         h.dictate(ControllerHarness.speech(seconds: 1))
         #expect(h.recordingEntries().isEmpty)
         #expect(try h.history.load().map(\.text) == ["Port it to CUDA."])
+        #expect(!h.logs.contains { $0.contains("Port it to CUDA") })
         #expect(h.paster.pasted.count == 1)
     }
 
@@ -193,6 +245,7 @@ struct DictationControllerDictationTests {
         h.release()
         #expect(h.paster.pasted.count == 1)
         #expect(h.logs.contains("--- Key UP ignored: recording never started ---"))
+        #expect(h.pill.calls.contains { $0.hasPrefix("error:") })
         // It reconnects the microphone rather than restarting.
         #expect(h.restarts.isEmpty)
         #expect(h.logs.contains("Preparing the microphone again (microphone stream could not open)."))
@@ -235,7 +288,7 @@ struct DictationControllerDictationTests {
         h.dictate(room)
         #expect(h.engine.finals.count == 1)
         #expect(h.paster.pasted.isEmpty)
-        #expect(h.pill.last == "hide")
+        #expect(h.pill.last?.hasPrefix("error:") == true)
         // The same level with real words in it, said quietly.
         h.engine.segments = ["Sure."]
         h.dictate(room)
@@ -337,6 +390,12 @@ struct DictationControllerPreviewTests {
         h.executor.drain()
         #expect(h.pill.last == "rec:one two three four five six\nseven eight nine ten eleven")
         h.executor.advance(0.5)
+        #expect(h.transcriber.previewRequests.isEmpty)
+        h.factory.deliver([Float](repeating: 0.0001, count: sampleRate))
+        h.executor.advance(0.5)
+        #expect(h.transcriber.previewRequests.isEmpty)
+        h.factory.deliver(ControllerHarness.speech(seconds: 0.5))
+        h.executor.advance(0.5)
         #expect(h.transcriber.previewRequests.count == 1)
         h.release()
         #expect(h.transcriber.finalBegun == 1)
@@ -346,6 +405,63 @@ struct DictationControllerPreviewTests {
         h.transcriber.releasePreview("late")
         h.executor.drain()
         #expect(!h.pill.calls.contains { $0.contains("late") })
+    }
+
+    @Test func longPreviewUsesOnlyRecentAudioAndFinalGetsEverything() throws {
+        let h = try ControllerHarness()
+        h.startAndBecomeReady()
+        h.press()
+        let speech = ControllerHarness.speech(seconds: 35)
+        h.factory.deliver(speech)
+        h.executor.advance(0.5)
+        #expect(h.transcriber.previewRequests.first?.samples == sampleRate * 12)
+        h.release()
+        #expect(h.engine.finals.last?.count == speech.count)
+    }
+
+    @Test func shortSpeechAndResumedSpeechUseTheNextPreviewTick() throws {
+        let h = try ControllerHarness()
+        h.startAndBecomeReady()
+        h.press()
+        h.factory.deliver(ControllerHarness.speech(seconds: 1))
+        h.executor.advance(1)
+        #expect(h.transcriber.previewRequests.first?.samples == sampleRate)
+        h.transcriber.releasePreview("hello")
+        h.executor.drain()
+        h.factory.deliver([Float](repeating: 0, count: sampleRate / 2))
+        h.executor.advance(0.5)
+        #expect(h.transcriber.previewRequests.isEmpty)
+        h.factory.deliver(ControllerHarness.speech(seconds: 0.5))
+        h.executor.advance(0.5)
+        #expect(h.transcriber.previewRequests.first?.samples == 2 * sampleRate)
+        h.release()
+        #expect(h.engine.finals.last?.count == 2 * sampleRate)
+    }
+
+    @Test func thermalPressureSkipsPreviewsButKeepsWarningsAndFinal() throws {
+        let h = try ControllerHarness()
+        h.thermalPressure = true
+        h.startAndBecomeReady()
+        h.press()
+        h.executor.advance(0.5)
+        #expect(h.pill.last == "rec:\(AudioGate.nativeFlatlineRecordingMessage)")
+        h.factory.deliver(ControllerHarness.speech(seconds: 2))
+        h.executor.advance(1)
+        #expect(h.transcriber.previewRequests.isEmpty)
+        h.release()
+        #expect(h.engine.finals.last?.count == 2 * sampleRate)
+    }
+
+    @Test func finalOnlyEngineSkipsPreviewRequests() throws {
+        let h = try ControllerHarness()
+        h.transcriber.supportsPreviews = false
+        h.startAndBecomeReady()
+        h.press()
+        h.factory.deliver(ControllerHarness.speech(seconds: 1))
+        h.executor.advance(1)
+        #expect(h.transcriber.previewRequests.isEmpty)
+        h.release()
+        #expect(h.engine.finals.last?.count == sampleRate)
     }
 
     @Test func aStreamOfZerosShowsTheMicrophoneWarningInsteadOfAPreview() throws {
@@ -468,6 +584,20 @@ struct DictationControllerSystemTests {
         h.controller.systemWoke()
         h.executor.drain()
         #expect(h.restarts == ["The warm-up pass after wake failed; restarting with a fresh Metal backend"])
+    }
+
+    @Test func resumeNotificationAndClockGapWarmOnlyOnceInEitherOrder() throws {
+        let h = try ControllerHarness()
+        h.startAndBecomeReady()
+        h.wall.addTimeInterval(600)
+        h.controller.systemWoke()
+        h.executor.advance(2)
+        h.wall.addTimeInterval(600)
+        h.executor.advance(2)
+        h.controller.systemWoke()
+        h.executor.drain()
+        #expect(h.watchdogs.filter { $0.name == "wake-warm-up" }.count == 2)
+        #expect(h.probe.probed.count == 3)
     }
 
     @Test func aBigWallClockGapCountsAsAWake() throws {

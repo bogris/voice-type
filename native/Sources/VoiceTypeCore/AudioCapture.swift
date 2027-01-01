@@ -270,6 +270,16 @@ public final class CaptureBuffer: @unchecked Sendable {
 
     public var sampleCount: Int { lock.withLock { samples.count } }
 
+    /// Keep a preview off the growing capture array so appending the next block
+    /// doesn't copy an entire long recording. Read count and tail together.
+    func previewWindow(after previous: Int, limit: Int) -> (total: Int, samples: [Float]) {
+        lock.withLock {
+            let count = samples.count
+            guard count > previous else { return (count, []) }
+            return (count, Array(samples.suffix(limit)))
+        }
+    }
+
     /// RMS of the last 512 samples (32 ms), which drives the REC bars.
     public var recentRMS: Double {
         lock.withLock {
@@ -344,6 +354,10 @@ public final class Recorder: @unchecked Sendable {
     public var hasAudio: Bool { capture.hasAudio }
 
     public func snapshot() -> [Float] { capture.snapshot() }
+
+    func previewWindow(after previous: Int, limit: Int) -> (total: Int, samples: [Float]) {
+        capture.previewWindow(after: previous, limit: limit)
+    }
 
     public func select(_ newSelection: MicrophoneSelection) {
         let changed = lock.withLock { () -> Bool in

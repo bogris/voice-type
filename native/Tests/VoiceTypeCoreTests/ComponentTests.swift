@@ -702,15 +702,29 @@ struct PillTests {
         return (PillController(surface: surface, scheduler: clock, now: { clock.now }, reduceMotion: { reduceMotion }), surface, clock)
     }
 
+    @Test func errorsTimeOutWithoutHidingTheNextRecording() {
+        let (pill, surface, clock) = make()
+        pill.showError("Check your connection.")
+        #expect(surface.presented.last?.state == .error)
+        clock.advance(3)
+        #expect(pill.isVisible)
+        clock.advance(2)
+        #expect(!pill.isVisible)
+        pill.showError("Check your connection.")
+        pill.showRecording()
+        clock.advance(5)
+        #expect(pill.state == .rec)
+    }
+
     @Test func successHoldsThenFadesAndHides() {
         let (pill, surface, clock) = make()
         pill.showDone(words: 1)
         #expect(surface.presented.last == PillAppearance(state: .done, text: "1 word"))
         #expect(surface.presented.last?.label == " 1 word")
         #expect(surface.presented.last?.color == .green)
-        clock.advance(0.21)
+        clock.advance(PillController.doneHoldSeconds - 0.01)
         #expect(pill.isVisible)
-        // The hold ends at 0.22 s and the first fade frame comes 16 ms later.
+        // The hold ends and the first fade frame comes 16 ms later.
         clock.advance(0.03)
         #expect(pill.isVisible && surface.alpha < 1)
         clock.advance(0.2)
@@ -732,7 +746,7 @@ struct PillTests {
         let (pill, surface, clock) = make(reduceMotion: true)
         pill.showDone(words: 2)
         #expect(surface.progress == .some(1))
-        clock.advance(0.22)
+        clock.advance(PillController.doneHoldSeconds)
         #expect(!pill.isVisible)
     }
 
@@ -781,7 +795,7 @@ struct PillTests {
 
     @Test func recordingKeepsItsNarrowLabel() {
         #expect(!PillAppearance(state: .rec, text: "").wideLabel)
-        #expect(PillAppearance(state: .processing, text: "x").label == " ...")
+        #expect(PillAppearance(state: .processing, text: "x").label == " Transcribing")
         #expect(PillAppearance(state: .processing, text: "x").preview == "x")
     }
 
@@ -1073,20 +1087,20 @@ struct InferenceWorkerTests {
         let worker = InferenceWorker(makeEngine: { engine })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         #expect(worker.modelState == .ready)
 
         let previewDone = DispatchSemaphore(value: 0)
         let result = ResultBox()
         worker.preview([Float](repeating: 0, count: 10), prompt: nil) { result.value = $0; previewDone.signal() }
-        engine.previewStarted.wait()
+        #expect(engine.previewStarted.wait(timeout: .now() + 10) == .success)
         let started = Date()
         worker.beginFinal()
         // No new previews between key-up and the final pass.
         worker.preview([Float](repeating: 0, count: 20), prompt: nil) { _ in }
         let final = try worker.run { engine, _ in try engine.transcribe([1, 2, 3], options: TranscribeOptions()) }
         #expect(Date().timeIntervalSince(started) < 0.5)
-        previewDone.wait()
+        #expect(previewDone.wait(timeout: .now() + 10) == .success)
         #expect(result.value == nil)
         #expect(final.text == "final")
         #expect(engine.lock.withLock { engine.order } == ["preview 10", "final 3"])
@@ -1141,7 +1155,7 @@ struct WordTimingWorkerTests {
         }, timingIdleSeconds: idle, log: { line in loads.lock.withLock { loads.logs.append(line) } })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         return worker
     }
 
@@ -1205,7 +1219,7 @@ struct WordTimingWorkerTests {
         }, idleTimer: { _, fire in timers.add(fire) })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         _ = worker.startWordTimings([0], promptTokens: [], timeout: 5).wait()
         // A barrier: the timing thread has finished the pass and set its countdown.
         _ = worker.timingEngineLoaded
@@ -1252,7 +1266,7 @@ struct WordTimingWorkerTests {
         }
         func transcribe(_ samples: [Float], options: TranscribeOptions, abort: AbortFlag?) throws -> Transcript {
             // Doesn't look at `abort`: a real hang wouldn't either.
-            release.wait()
+            #expect(release.wait(timeout: .now() + 10) == .success)
             return Transcript(segments: [])
         }
         func promptTokens(for prompt: String?) -> [Int32] { [] }
@@ -1264,7 +1278,7 @@ struct WordTimingWorkerTests {
                                      log: { line in loads.lock.withLock { loads.logs.append(line) } })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         let started = Date()
         let pass = worker.startWordTimings([0], promptTokens: [], timeout: 0.2)
         #expect(pass.wait() == nil)
@@ -1295,14 +1309,14 @@ struct WordTimingWorkerTests {
         let gate = DispatchSemaphore(value: 0), loading = DispatchSemaphore(value: 0)
         let worker = InferenceWorker(makeEngine: { TimingEngine() }, makeTimingEngine: {
             loading.signal()
-            gate.wait()
+            #expect(gate.wait(timeout: .now() + 10) == .success)
             return TimingEngine()
         })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         worker.prepareWordTimings()
-        loading.wait()
+        #expect(loading.wait(timeout: .now() + 10) == .success)
         let started = Date()
         let final = try? worker.run { engine, _ in try engine.transcribe([1], options: TranscribeOptions()) }
         #expect(final?.text == "timed")
@@ -1323,21 +1337,21 @@ struct WordTimingWorkerTests {
         })
         let loaded = DispatchSemaphore(value: 0)
         worker.load { _ in loaded.signal() }
-        loaded.wait()
+        #expect(loaded.wait(timeout: .now() + 10) == .success)
         let finalDone = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             _ = try? worker.run { _, _ in
                 inFinal.signal()
-                finishFinal.wait()
+                #expect(finishFinal.wait(timeout: .now() + 10) == .success)
                 order.add("final")
             }
             finalDone.signal()
         }
-        inFinal.wait()
+        #expect(inFinal.wait(timeout: .now() + 10) == .success)
         worker.prepareWordTimings()
         Thread.sleep(forTimeInterval: 0.1)
         finishFinal.signal()
-        finalDone.wait()
+        #expect(finalDone.wait(timeout: .now() + 10) == .success)
         #expect(worker.timingEngineLoaded)
         #expect(order.items == ["final", "timing load"])
     }
@@ -1358,15 +1372,15 @@ struct WordTimingWorkerTests {
         DispatchQueue.global().async {
             _ = try? worker.run { _, _ in
                 inFinal.signal()
-                gate.wait()
+                #expect(gate.wait(timeout: .now() + 10) == .success)
             }
             finalDone.signal()
         }
-        inFinal.wait()
+        #expect(inFinal.wait(timeout: .now() + 10) == .success)
         let pass = worker.startWordTimings([0], promptTokens: [], timeout: 5)
         pass.cancel()
         gate.signal()
-        finalDone.wait()
+        #expect(finalDone.wait(timeout: .now() + 10) == .success)
         #expect(pass.wait() == nil)
         // Neither loaded nor run.
         #expect(!worker.timingEngineLoaded)

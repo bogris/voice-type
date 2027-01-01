@@ -13,6 +13,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         /// Nil text means it couldn't be done.
         var retranscribe: (String, @escaping (String?) -> Void) -> Void
         var fix: (String, String, @escaping (Bool) -> Void) -> Void
+        var delete: (HistoryItem?, @escaping (Bool) -> Void) -> Void
     }
 
     struct Day: Identifiable {
@@ -60,7 +61,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var days: [Day] {
         let words = PythonText.strip(query)
         let shown = words.isEmpty ? items : items.filter {
-            $0.bestText.localizedCaseInsensitiveContains(words) || $0.text.localizedCaseInsensitiveContains(words)
+            $0.matches(words)
         }
         let calendar = Calendar.current
         var days: [Day] = []
@@ -97,11 +98,13 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     // MARK: Row actions
 
     func copy(_ item: HistoryItem) {
-        let text = item.bestText
+        copyText(item.bestText)
+    }
+
+    func copyText(_ text: String) {
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        show("Copied")
+        show(NSPasteboard.general.setString(text, forType: .string) ? "Copied" : "Couldn’t copy text")
     }
 
     func togglePlay(_ item: HistoryItem) {
@@ -114,7 +117,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             let player = try AVAudioPlayer(contentsOf: url)
             player.delegate = self
-            player.play()
+            guard player.play() else { show("Couldn’t start playback"); return }
             self.player = player
             playingID = item.id
         } catch {
@@ -151,7 +154,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 return
             }
             self.change(item.id) { $0.retranscribedText = text }
-            if text.isEmpty { self.show("Whisper heard nothing") }
+            self.show(text.isEmpty ? "Whisper heard nothing" : text == item.bestText ? "Same transcript" : "Transcribed on this Mac")
         }
     }
 
@@ -169,6 +172,20 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    @Published private(set) var deleting = false
+
+    func delete(_ item: HistoryItem?) {
+        guard !deleting else { return }
+        deleting = true
+        stopPlaying()
+        actions.delete(item) { [weak self] success in
+            guard let self else { return }
+            self.deleting = false
+            self.reload()
+            self.show(success ? (item == nil ? "History cleared" : "Dictation deleted") : "Couldn’t delete everything. Check the data folder.")
+        }
+    }
+
     func showInFinder(_ item: HistoryItem) {
         guard let url = item.audioURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -182,6 +199,9 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func show(_ message: String) {
         toastTimer?.cancel()
         toast = message
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue
+        ])
         let timer = DispatchWorkItem { [weak self] in self?.toast = nil }
         toastTimer = timer
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: timer)
@@ -190,25 +210,33 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
 struct HistoryView: View {
     @ObservedObject var model: HistoryModel
+    @FocusState private var searching: Bool
+    @State private var clearing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search", text: $model.query)
-                    .textFieldStyle(.plain)
-                if !model.query.isEmpty {
-                    Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.borderless)
-                        .help("Clear")
+        content
+            .frame(minWidth: 520, maxWidth: .infinity, minHeight: 360, maxHeight: .infinity)
+            .navigationTitle("History")
+            .navigationSubtitle("Stored on this Mac")
+            .searchable(text: $model.query, placement: .toolbar, prompt: "Search dictations")
+            .searchFocused($searching)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button("Clear All History…", role: .destructive) { clearing = true }
+                    } label: { Label("History actions", systemImage: "ellipsis") }
+                    .disabled(model.deleting || !model.working.isEmpty)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            Divider()
-            content
-        }
-        .frame(minWidth: 520, minHeight: 360)
+            .confirmationDialog("Permanently clear all history?", isPresented: $clearing, titleVisibility: .visible) {
+                Button("Delete All Dictations", role: .destructive) { model.delete(nil) }
+            } message: {
+                Text("Deletes all transcripts, recordings, previous crash recovery files and labelled copies, including those outside the search results. Screenshots expire separately. Older logs may still contain text.")
+            }
+            .background {
+                Button("Find") { searching = true }.keyboardShortcut("f").hidden()
+            }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
                 Text(toast)
@@ -220,7 +248,7 @@ struct HistoryView: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: model.toast)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.toast)
     }
 
     @ViewBuilder private var content: some View {
@@ -228,7 +256,7 @@ struct HistoryView: View {
         if !model.loaded {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.items.isEmpty {
-            ContentUnavailableView("No Dictations Yet", systemImage: "waveform")
+            ContentUnavailableView("No Dictations Yet", systemImage: "waveform", description: Text("Hold your microphone shortcut, speak, then release to paste. Your recent dictations will appear here."))
         } else if days.isEmpty {
             ContentUnavailableView.search(text: model.query)
         } else {
@@ -250,6 +278,7 @@ private struct HistoryRow: View {
     let item: HistoryItem
     @ObservedObject var model: HistoryModel
     @State private var fixing = false
+    @State private var deleting = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -258,12 +287,32 @@ private struct HistoryRow: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 64, alignment: .leading)
             VStack(alignment: .leading, spacing: 4) {
-                mainText
+                if item.bestText.isEmpty {
+                    mainText
+                } else {
+                    Button { model.copy(item) } label: {
+                        Text(item.bestText).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Copy transcript")
+                    .help("Click to copy")
+                }
+                if let reason = item.failureReason, !reason.isEmpty {
+                    Text(reason).foregroundStyle(.secondary).font(.callout).textSelection(.enabled)
+                }
+                if let again = item.retranscribedText, !again.isEmpty, again != item.bestText {
+                    Button { model.copyText(again) } label: {
+                        Label(again, systemImage: "waveform").font(.callout).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Copy new transcript")
+                    .help("Copy new transcript")
+                }
                 if let fixed = item.correctedText, !item.text.isEmpty, fixed != item.text {
                     Text(item.text).strikethrough().foregroundStyle(.secondary).font(.callout)
                 }
                 if !item.screenshots.isEmpty {
-                    HStack(spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 72))], alignment: .leading, spacing: 6) {
                         ForEach(item.screenshots, id: \.self) { Thumbnail(url: $0) }
                     }
                     .padding(.top, 2)
@@ -274,11 +323,13 @@ private struct HistoryRow: View {
                 if item.recovered {
                     Image(systemName: "arrow.uturn.backward")
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Recovered dictation")
                         .help("Recovered after Voice Type was cut off mid-dictation")
                 }
                 if item.correctedText != nil {
                     Image(systemName: "checkmark.seal")
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Corrected and archived")
                         .help("Fixed, and kept as a labelled clip")
                 }
                 if model.working.contains(item.id) {
@@ -292,27 +343,34 @@ private struct HistoryRow: View {
                         Image(systemName: model.playingID == item.id ? "stop.fill" : "play.fill")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(model.playingID == item.id ? "Stop recording playback" : "Play recording")
                     .help(model.playingID == item.id ? "Stop" : "Play")
                 }
                 Menu {
                     Button("Copy") { model.copy(item) }.disabled(item.bestText.isEmpty)
-                    if item.recordingID != nil {
-                        Button("Fix It...") { fixing = true }
-                        Button("Transcribe Again") { model.transcribeAgain(item) }.disabled(!model.canTranscribe)
+                    if item.recordingID != nil && item.audioURL != nil {
+                        Button("Fix It…") { fixing = true }
+                        Button("Transcribe Again on This Mac") { model.transcribeAgain(item) }.disabled(!model.canTranscribe)
                         Button("Show in Finder") { model.showInFinder(item) }
                     }
+                    Divider()
+                    Button("Delete…", role: .destructive) { deleting = true }
+                        .disabled(model.deleting || model.working.contains(item.id))
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("Dictation actions")
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
             }
         }
-        .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .onTapGesture { model.copy(item) }
-        .help(item.bestText.isEmpty ? "" : "Click to copy")
+        .padding(.vertical, 8)
+        .confirmationDialog("Delete this dictation?", isPresented: $deleting, titleVisibility: .visible) {
+            Button("Delete Dictation", role: .destructive) { model.delete(item) }
+        } message: {
+            Text("Deletes the transcript, recording and any labelled copy. Marked screenshots expire separately.")
+        }
         .popover(isPresented: $fixing, arrowEdge: .bottom) {
             FixItView(text: item.bestText) { text in
                 fixing = false
@@ -321,19 +379,8 @@ private struct HistoryRow: View {
         }
     }
 
-    @ViewBuilder private var mainText: some View {
-        if let fixed = item.correctedText {
-            Text(fixed).textSelection(.enabled)
-        } else if !item.text.isEmpty {
-            Text(item.text).textSelection(.enabled)
-        } else if let again = item.retranscribedText, !again.isEmpty {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: "waveform").foregroundStyle(.secondary).help("Transcribed again; this wasn't typed")
-                Text(again).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-        } else {
-            Text(Self.outcomeText(item)).foregroundStyle(.secondary)
-        }
+    private var mainText: some View {
+        Text(Self.outcomeText(item)).foregroundStyle(.secondary)
     }
 
     static func outcomeText(_ item: HistoryItem) -> String {
@@ -341,7 +388,7 @@ private struct HistoryRow: View {
         case .typed: return ""
         case .nothingTyped: return item.retranscribedText != nil ? "Whisper heard nothing" : "Nothing typed"
         case .noAudio: return "No microphone audio"
-        case .failed: return "Failed"
+        case .failed: return "Dictation failed"
         case .notTranscribed: return "Not transcribed"
         }
     }
@@ -358,7 +405,11 @@ private struct FixItView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 10) {
+            Text("Correct transcript").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+            Text("Saving keeps a permanent copy of the audio and corrected text in the labelled folder on this Mac.")
+                .font(.callout).foregroundStyle(.secondary).frame(width: 340, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $text)
+                .accessibilityLabel("Correct transcript")
                 .font(.body)
                 .frame(width: 340, height: 90)
                 .scrollContentBackground(.hidden)
@@ -395,7 +446,7 @@ private struct Thumbnail: View {
             .overlay(RoundedRectangle(cornerRadius: 4).stroke(.separator))
         }
         .buttonStyle(.plain)
-        .help("Open the screenshot")
+        .accessibilityLabel("Open screenshot").help("Open the screenshot")
         .task(id: url) { image = await ThumbnailCache.shared.image(for: url) }
     }
 }

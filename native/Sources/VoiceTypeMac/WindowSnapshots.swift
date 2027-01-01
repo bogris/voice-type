@@ -9,21 +9,26 @@ public enum WindowSnapshots {
     public static func render(to directory: URL) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        switch ProcessInfo.processInfo.environment["VOICE_TYPE_SNAPSHOT_APPEARANCE"] {
+        case "light": app.appearance = NSAppearance(named: .aqua)
+        case "dark": app.appearance = NSAppearance(named: .darkAqua)
+        default: break
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let actions = SettingsModel.Actions(setEnabled: { _ in }, chooseMicrophone: { _ in }, update: { _, _ in },
                                             openLog: {}, openDataFolder: {}, restart: {})
-        let settings = SettingsModel(actions: actions, catalog: CoreAudioCatalog())
+        let settings = SettingsModel(actions: actions, catalog: CoreAudioCatalog(), engine: SettingsFile.load().transcription)
         var status = NativeStatus.read() ?? NativeStatus(pid: getpid(), state: "idle")
         status.enabled = true
         settings.reload(status: status)
-        for (tab, name) in [(SettingsModel.Tab.general, "settings-general"), (.words, "settings-words"), (.permissions, "settings-permissions")] {
+        for (tab, name) in [(SettingsModel.Tab.general, "settings-general"), (.shortcuts, "settings-shortcuts"), (.transcription, "settings-transcription"), (.words, "settings-words"), (.permissions, "settings-permissions")] {
             settings.tab = tab
-            try snapshot(AnyView(SettingsView(model: settings)), size: NSSize(width: 520, height: 500), to: directory.appendingPathComponent("\(name).png"))
+            try snapshot(AnyView(SettingsView(model: settings)), size: SettingsView.size, to: directory.appendingPathComponent("\(name).png"))
         }
 
         let history = HistoryModel(actions: HistoryModel.Actions(
             load: { done in done(DictationHistory.load(recordings: VoiceTypePaths.recordingsDirectory, historyFile: VoiceTypePaths.historyFile)) },
-            retranscribe: { _, done in done(nil) }, fix: { _, _, done in done(false) }
+            retranscribe: { _, done in done(nil) }, fix: { _, _, done in done(false) }, delete: { _, done in done(false) }
         ))
         history.reload()
         try snapshot(AnyView(HistoryView(model: history)), size: NSSize(width: 680, height: 560), to: directory.appendingPathComponent("history.png"))
@@ -37,8 +42,8 @@ public enum WindowSnapshots {
         let window = UnconstrainedWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
                                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: view)
-        window.setContentSize(size)
+        window.title = url.lastPathComponent == "history.png" ? "Voice Type Native History" : "Voice Type Native Settings"
+        HostedWindow.install(view, in: window, size: size)
         window.order(.below, relativeTo: 0)
         let deadline = Date().addingTimeInterval(2)
         while Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05)) }

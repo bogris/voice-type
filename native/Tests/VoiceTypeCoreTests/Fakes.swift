@@ -135,6 +135,7 @@ final class FakeProbe: MicrophoneProbing, @unchecked Sendable {
 }
 
 final class ScriptedEngine: DictationEngine, @unchecked Sendable {
+    var isLocal = true
     var segments: [String]
     /// Word timings for the first segment, given only when they're asked for.
     var timedWords: [TimedText] = []
@@ -171,6 +172,7 @@ final class ScriptedEngine: DictationEngine, @unchecked Sendable {
 /// A synchronous stand-in for InferenceWorker. Previews wait until the test releases them.
 final class FakeTranscriber: Transcribing, @unchecked Sendable {
     let engine: ScriptedEngine
+    var supportsPreviews = true
     var modelState: InferenceWorker.ModelState = .notStarted
     var loadResult: Result<Void, Error>? = .success(())
     private var pendingLoad: ((Result<Void, Error>) -> Void)?
@@ -243,6 +245,7 @@ final class FakePill: PillPresenting, @unchecked Sendable {
     var last: String? { calls.last }
 
     func showRecording(_ preview: String) { calls.append("rec:\(preview)") }
+    func showError(_ text: String) { calls.append("error:\(text)") }
     func showProcessing(_ preview: String) { calls.append("processing:\(preview)") }
     func showDone(words: Int) { calls.append("done:\(words)") }
     func showDone(words: Int, shots: Int) { calls.append("done:\(words)+\(shots)") }
@@ -302,6 +305,8 @@ final class ControllerHarness: @unchecked Sendable {
     private(set) var snapshots: [ControllerSnapshot] = []
     private(set) var watchdogs: [(name: String, timeout: Double, fire: () -> Void)] = []
     var frontmost: TargetApp? = TargetApp(pid: 42, name: "T3 Code")
+    var modelAvailable = false
+    var thermalPressure = false
     var coreAudioHangs = false
     var wall = Date(timeIntervalSince1970: 1_792_548_000)
     var recorder: Recorder!
@@ -340,7 +345,7 @@ final class ControllerHarness: @unchecked Sendable {
         let readiness = MicrophoneReadiness(probe: probe, now: { executor.now }, sleep: { executor.sleep($0) }, log: log)
         let finaliser = Finaliser(transcriber: transcriber, pill: pill, paster: paster, archive: archive, history: history,
                                   log: log, now: { executor.now })
-        let ports = DictationController.Ports(
+        var ports = DictationController.Ports(
             recorder: recorder, transcriber: transcriber, readiness: readiness, pill: pill, finaliser: finaliser,
             frontmostApp: { [unowned self] in self.frontmost }, archive: archive,
             loadSettings: { [unowned self] in SettingsFile(url: self.directory.appendingPathComponent("settings.json"), json: self.settingsJSON) },
@@ -358,6 +363,8 @@ final class ControllerHarness: @unchecked Sendable {
                                                  log: log, bounded: { _, work in work(); return true }) : nil,
             recovered: { [unowned self] in self.recovered.append(contentsOf: $0) }
         )
+        ports.thermalPressure = { [unowned self] in self.thermalPressure }
+        ports.modelAvailable = { [unowned self] in self.modelAvailable }
         controller = DictationController(ports: ports)
     }
 

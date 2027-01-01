@@ -69,9 +69,11 @@ esac
 say() { printf '%s\n' "$*"; }
 die() { printf 'build-app: %s\n' "$*" >&2; exit 1; }
 
-version="0.1.0"
+version="0.2.0"
 build_number="$(git -C "$REPO_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
 commit="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+if [[ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)" ]]; then commit="$commit-dirty"; fi
 
 # Only explicit personal installs may select a different certificate. Never use an ad hoc
 # identity for installation, including when a personal certificate is missing or ambiguous.
@@ -84,6 +86,7 @@ if [[ "$mode" == "install" ]]; then
     done < <(sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' <<<"$signing_identities" | sort -u)
     if [[ -n "$personal_identity" ]]; then
       found=false
+      [[ ${#personal_candidates[@]} -gt 0 ]] || die "the requested Apple Development certificate isn't available in this Mac's keychain."
       for candidate in "${personal_candidates[@]}"; do
         [[ "$candidate" != "$personal_identity" ]] || found=true
       done
@@ -104,7 +107,11 @@ if [[ "$mode" == "install" ]]; then
 fi
 
 say "Building (release)..."
-(cd "$NATIVE_DIR" && swift build -c release --product voice-type-native)
+# Swift Build in Xcode 27.3 can stamp the deployment target as the linked SDK, which
+# affects AppKit compatibility behavior. Keep the minimum in sync with Package.swift.
+sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+(cd "$NATIVE_DIR" && swift build -c release --product voice-type-native \
+  -Xlinker -platform_version -Xlinker macos -Xlinker 26.0 -Xlinker "$sdk_version")
 bin_dir="$(cd "$NATIVE_DIR" && swift build -c release --show-bin-path)"
 [[ -x "$bin_dir/voice-type-native" ]] || die "no binary at $bin_dir/voice-type-native"
 [[ -d "$bin_dir/whisper.framework" ]] || die "no whisper.framework next to the binary in $bin_dir"
@@ -164,9 +171,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Voice Type Native transcribes meeting audio while you hold F11. Audio keeps playing through your headphones or speakers.</string>
+  <string>Hold the meeting shortcut to transcribe playback. Audio stays on this Mac unless you enable OpenAI.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Voice Type Native listens while you hold F12 or Right Control, and turns what you say into text.</string>
+  <string>Hold your microphone shortcut to dictate. Audio stays on this Mac unless you enable OpenAI.</string>
 </dict>
 </plist>
 PLIST
@@ -219,20 +226,11 @@ installed="$HOME/Applications/$APP_NAME.app"
 executable="$installed/Contents/MacOS/voice-type-native"
 domain="gui/$(id -u)"
 
-mkdir -p "$HOME/Applications" "$agents_dir" "$HOME/Library/Logs/Voice Type"
-# Swap whole bundles with renames, so a running copy keeps its own files until it restarts.
-rm -rf "$HOME/Applications/.$APP_NAME.app.new" "$HOME/Applications/.$APP_NAME.app.old"
-ditto "$app" "$HOME/Applications/.$APP_NAME.app.new"
-if [[ -d "$installed" ]]; then mv "$installed" "$HOME/Applications/.$APP_NAME.app.old"; fi
-mv "$HOME/Applications/.$APP_NAME.app.new" "$installed"
-rm -rf "$HOME/Applications/.$APP_NAME.app.old"
-# Tell Launch Services about the swapped bundle, or Finder and System Settings can keep
-# showing the previous build's icon.
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$installed" >/dev/null 2>&1 || true
-say "Installed $installed"
-
+# Verify the pinned model before swapping the app. Preserve a damaged file until
+# its replacement has been verified, including when a download fails.
 model="$data_dir/models/$MODEL_NAME"
-if [[ ! -f "$model" ]]; then
+if [[ -e "$model" && ! -f "$model" ]]; then die "expected a model file at $model"; fi
+if [[ ! -f "$model" ]] || [[ "$(shasum -a 256 "$model" | cut -d' ' -f1)" != "$MODEL_SHA256" ]]; then
   mkdir -p "$data_dir/models"
   if [[ -f "$BENCHMARK_MODEL" ]]; then
     say "Copying the speech model from $BENCHMARK_MODEL..."
@@ -246,9 +244,26 @@ if [[ ! -f "$model" ]]; then
     rm -f "$model.part"
     die "the model's SHA-256 is $actual, not $MODEL_SHA256"
   fi
+  if [[ -f "$model" ]]; then
+    backup="$model.invalid.$(date +%s).$$"
+    ln "$model" "$backup" || die "could not preserve the old model at $backup"
+    say "Kept the original model at $backup"
+  fi
   mv "$model.part" "$model"
   say "Model in place: $model"
 fi
+
+mkdir -p "$HOME/Applications" "$agents_dir" "$HOME/Library/Logs/Voice Type"
+# Swap whole bundles with renames, so a running copy keeps its own files until it restarts.
+rm -rf "$HOME/Applications/.$APP_NAME.app.new" "$HOME/Applications/.$APP_NAME.app.old"
+ditto "$app" "$HOME/Applications/.$APP_NAME.app.new"
+if [[ -d "$installed" ]]; then mv "$installed" "$HOME/Applications/.$APP_NAME.app.old"; fi
+mv "$HOME/Applications/.$APP_NAME.app.new" "$installed"
+rm -rf "$HOME/Applications/.$APP_NAME.app.old"
+# Tell Launch Services about the swapped bundle, or Finder and System Settings can keep
+# showing the previous build's icon.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$installed" >/dev/null 2>&1 || true
+say "Installed $installed"
 
 "$executable" launch-agent-plist "$executable" > "$plist.tmp"
 plutil -lint "$plist.tmp" >/dev/null

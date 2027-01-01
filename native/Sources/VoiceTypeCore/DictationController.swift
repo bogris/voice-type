@@ -50,6 +50,8 @@ public final class DictationController: @unchecked Sendable {
         public var meetingRecorder: Recorder?
         public var recorder: Recorder
         public var transcriber: Transcribing
+        public var thermalPressure: () -> Bool = { false }
+        public var modelAvailable: () -> Bool = { false }
         public var readiness: MicrophoneReadiness
         public var pill: PillPresenting
         public var finaliser: Finaliser
@@ -156,6 +158,8 @@ public final class DictationController: @unchecked Sendable {
     private var countdownTimer: Cancellable?
     private var previewTimer: Cancellable?
     private var lastPreview = ""
+    private var previewSampleCount = 0
+    private var previewHasSignal = false
     private var previewPasses = 0
     private var previewSeconds = 0.0
 
@@ -175,6 +179,7 @@ public final class DictationController: @unchecked Sendable {
     private var pendingMicrophoneChange = false
     private var pendingIdleAction: (label: String, work: () -> Void)?
     private var lastWall: Date
+    private var lastWake: Date?
     private var lastCleanup = -Double.infinity
     private var recoveryStarted = false
     /// Recovery is transcribing on the finalise lane. A restart or Quit waits for it, as it
@@ -214,6 +219,11 @@ public final class DictationController: @unchecked Sendable {
     public func start() {
         ports.log("Settings: microphone_name='\(settings.microphoneName)'  audio_recording_enabled=\(settings.audioRecordingEnabled ? "True" : "False")  draw_on_screen_enabled=\(settings.drawOnScreenEnabled ? "True" : "False")")
         cleanUpRecordings()
+        loadModel()
+        scheduleTick()
+    }
+
+    private func loadModel() {
         let watchdog = ports.makeWatchdog("model-load", Deadlines.modelLoad) { [ports] in
             ports.restartProcess("Final model load exceeded \(Int(Deadlines.modelLoad))s; restarting with a fresh native backend")
         }
@@ -224,7 +234,6 @@ public final class DictationController: @unchecked Sendable {
             self.ports.queue.run { self.modelLoaded(result) }
         }
         beginPreparation(reason: "startup", warmUp: false)
-        scheduleTick()
     }
 
     private func modelLoaded(_ result: Result<Void, Error>) {
@@ -236,9 +245,11 @@ public final class DictationController: @unchecked Sendable {
             startRecovery()
             checkPreparationDone()
         case let .failure(error as ModelFileMissing):
-            ports.log("Speech model missing: \(error.path). Run native/scripts/build-app.sh to install it.")
+            ports.log("Speech model missing or incomplete: \(error.path). Run native/scripts/build-app.sh to install it.")
+            cancelReadiness?.set()
             phase = .needsModel
-            message = "Speech model missing"
+            message = "Speech model missing or incomplete"
+            if noticeRevealed { ports.pill.showError("Speech model missing or incomplete. Open Settings.") }
             publish()
         case let .failure(error):
             ports.log("Final model failed to load: \(error.localizedDescription)")
@@ -389,7 +400,9 @@ public final class DictationController: @unchecked Sendable {
         keyDown = down
         if down {
             switch phase {
-            case .starting, .needsModel:
+            case .needsModel:
+                ports.pill.showError("Speech model missing or incomplete. Open Settings.")
+            case .starting:
                 // Status stays off screen until someone tries to dictate: every wake used to
                 // pop it up, which got in the way. A key press that does nothing needs
                 // explaining, though, so it shows from the first press until ready.
@@ -451,12 +464,12 @@ public final class DictationController: @unchecked Sendable {
             lastStartFailed = true
             if audioSource == .systemAudio {
                 activeRecorder.close()
-                ports.pill.showProcessing("Meeting audio unavailable. Allow System Audio Recording in System Settings, and check the selected meeting app.")
+                ports.pill.showError("Check the meeting app and allow System Audio Recording in Settings.")
                 ports.log("Meeting audio capture could not start; microphone settings were left unchanged.")
                 if activeRecorder.restartRequired { ports.restartProcess("System audio capture hung inside Core Audio") }
                 return
             }
-            ports.pill.hide()
+            ports.pill.showError("Couldn’t open the microphone. Reconnecting…")
             if ports.recorder.restartRequired {
                 ports.restartProcess("microphone stream could not open; relaunching the Core Audio backend")
             } else {
@@ -475,6 +488,8 @@ public final class DictationController: @unchecked Sendable {
         recording = ActiveRecording(generation: generation, downSince: downSince, target: target, captureReadyDelay: ready,
                                     firstAudioDelay: nil, settings: settings, spooled: spooled)
         lastPreview = ""
+        previewSampleCount = 0
+        previewHasSignal = false
         previewPasses = 0
         previewSeconds = 0
         let gen = generation
@@ -519,8 +534,16 @@ public final class DictationController: @unchecked Sendable {
 
     private func previewTick(_ gen: Int) {
         guard phase == .recording, gen == generation, let active = recording else { return }
-        let samples = activeRecorder.snapshot()
-        if AudioGate.isMissingAudio(sampleCount: samples.count, keyHoldSeconds: ports.now() - active.downSince) {
+        // Still check for a dead stream until audio arrives. After that, avoid
+        // copying PCM until the Mac cools down.
+        let overheated = ports.thermalPressure()
+        if previewHasSignal && overheated {
+            schedulePreview(gen)
+            return
+        }
+        // The pill shows just the last few words. Keep the whole capture for key-up.
+        let (total, samples) = activeRecorder.previewWindow(after: previewSampleCount, limit: 12 * sampleRate)
+        if AudioGate.isMissingAudio(sampleCount: total, keyHoldSeconds: ports.now() - active.downSince) {
             // The stream started but nothing has come: say so now rather than at key-up,
             // which reconnects the microphone.
             ports.pill.showRecording(audioSource == .systemAudio ? "Meeting audio: waiting for sound" : AudioGate.nativeFlatlineRecordingMessage)
@@ -531,12 +554,28 @@ public final class DictationController: @unchecked Sendable {
             schedulePreview(gen)
             return
         }
+        let newCount = total - previewSampleCount
+        previewSampleCount = total
+        // New room noise alone doesn't warrant another pass. A quiet voice still
+        // reaches the full final pass, which has its own, more conservative gates.
+        let audible = samples.suffix(newCount).contains { abs($0) >= 0.002 }
+        if !audible && previewHasSignal {
+            schedulePreview(gen)
+            return
+        }
         let levels = AudioLevels(samples: samples)
-        if AudioGate.isFlatlineAudioCapture(durationSec: levels.durationSec, rms: levels.rms, peak: levels.peak) {
+        if !previewHasSignal && AudioGate.isFlatlineAudioCapture(durationSec: levels.durationSec, rms: levels.rms, peak: levels.peak) {
             // Whisper turns a stream of zeros into "Thank you." Keep that out of the preview;
             // key-up sees the same zeros and reconnects the microphone.
             lastPreview = ""
             ports.pill.showRecording(audioSource == .systemAudio ? "Meeting audio: waiting for sound" : AudioGate.nativeFlatlineRecordingMessage)
+            schedulePreview(gen)
+            return
+        }
+        previewHasSignal = true
+        // Once the microphone has delivered a signal, a final-only engine needs no timer.
+        guard ports.transcriber.supportsPreviews else { return }
+        guard audible, !overheated else {
             schedulePreview(gen)
             return
         }
@@ -653,7 +692,7 @@ public final class DictationController: @unchecked Sendable {
         }
         if audioSource == .systemAudio {
             if activeRecorder.restartRequired { ports.restartProcess("System audio capture needs recovery"); return }
-            if outcome.flatline { ports.pill.showProcessing("No meeting audio. Check playback and System Audio Recording permission.") }
+            if outcome.flatline { ports.pill.showError("No meeting audio. Check playback and System Audio Recording permission.") }
             publish()
             runPendingIdleWork()
             return
@@ -722,6 +761,11 @@ public final class DictationController: @unchecked Sendable {
     /// rebuilds the audio, checks the microphone again and does one silent warm-up pass,
     /// and never in the middle of a dictation.
     public func systemWoke() {
+        // The workspace notification and the wall-clock gap can arrive in either order.
+        let wall = ports.wallClock()
+        lastWall = wall
+        if let lastWake, (0..<(Self.tickSeconds * 2)).contains(wall.timeIntervalSince(lastWake)) { return }
+        lastWake = wall
         switch phase {
         case .recording, .finalising:
             ports.log("macOS woke during a dictation; reconnecting audio once it's done.")
@@ -845,6 +889,10 @@ public final class DictationController: @unchecked Sendable {
             ports.log(String(format: "System resume detected after a %.1fs gap.", gap))
             systemWoke()
         }
+        if phase == .needsModel && ports.modelAvailable() {
+            ports.log("Local model restored. Retrying.")
+            loadModel()
+        }
         if phase == .starting && !micReady && ports.now() - lastReadinessProgress > Self.readinessStallSeconds {
             ports.restartProcess("The microphone check has been stuck for over \(Int(Self.readinessStallSeconds))s (Core Audio hung); restarting with a fresh process")
         }
@@ -856,6 +904,8 @@ public final class DictationController: @unchecked Sendable {
         lastCleanup = ports.now()
         let ports = self.ports
         DispatchQueue.global(qos: .utility).async {
+            do { try ports.finaliser.history.prune() }
+            catch { ports.log("Couldn’t prune expired history: \(error.localizedDescription)") }
             let removed = ports.archive.cleanup()
             if removed > 0 { ports.log("Deleted \(removed) expired recording archive file(s).") }
             if let marks = ports.marks {

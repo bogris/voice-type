@@ -74,6 +74,19 @@ public final class TranscriptionHistory: @unchecked Sendable {
         }
     }
 
+    /// Use the same lock as append, even if saving future dictations is disabled.
+    public func prune() throws {
+        try lock.withLock { _ = try loadOldestFirst() }
+    }
+
+    func remove(_ entry: Entry?) throws {
+        try lock.withLock {
+            let entries = try loadOldestFirst()
+            let kept = entry.map { target in entries.filter { $0 != target } } ?? []
+            if kept.count != entries.count { try writeAtomic(kept) }
+        }
+    }
+
     /// Newest first.
     public func load() throws -> [Entry] {
         try lock.withLock {
@@ -89,7 +102,8 @@ public final class TranscriptionHistory: @unchecked Sendable {
     }
 
     private func loadOldestFirst() throws -> [Entry] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data = try Data(contentsOf: url)
         // errors="replace", then splitlines(). The file only ever holds \n line ends; the
         // other separators splitlines() knows would be escaped inside JSON strings anyway.
         let text = String(decoding: data, as: UTF8.self)

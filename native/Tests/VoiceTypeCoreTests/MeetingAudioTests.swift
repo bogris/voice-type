@@ -44,6 +44,7 @@ struct MeetingAudioTests {
         #expect(h.phase == .idle)
         #expect(h.restarts.isEmpty)
         #expect(h.probe.probed.count == 1)
+        #expect(h.pill.last?.hasPrefix("error:") == true)
         #expect(h.pill.last?.contains("System Audio Recording") == true)
     }
     @Test func meetingSilenceDoesNotRunMicrophoneReadinessAgain() throws {

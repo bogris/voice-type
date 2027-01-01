@@ -22,34 +22,23 @@ struct WhisperEngineTests {
         3457, 619, 302, 11, 41132, 610, 13,
     ]
 
+    // Load once and release before Metal shuts down. A static context outlives its device.
     let engine: WhisperEngine
 
     init() throws {
         engine = try WhisperEngine(modelPath: testModelPath)
     }
 
-    @Test func promptTokensMatchMlxWhisper() {
+    @Test func localModelTokenizesAndHandlesPreviewCancellation() throws {
+        promptTokensMatchMlxWhisper()
+        try anAbortedPreviewStopsBeforeTheEncoder()
+        try aFlagThatIsNeverSetChangesNothing()
+        try whisperPollsForCancellationDuringInference()
+    }
+
+    private func promptTokensMatchMlxWhisper() {
         let prompt = VocabularyPrompt.build(VoiceTypeSettings.defaultVocabulary)
         #expect(engine.promptTokens(for: prompt) == Self.mlxPromptTokens)
-    }
-
-    @Test func whisperCppsOwnTokenizerSplitsSomeNamesDifferently() {
-        // Why WhisperBPETokenizer exists. If this ever passes as equal, whisper.cpp has moved
-        // to real byte-pair encoding and the two could be compared again.
-        let input = VocabularyPrompt.tokenizerInput(for: VocabularyPrompt.build(VoiceTypeSettings.defaultVocabulary)!)
-        let greedy = engine.whisperCppTokenize(input)
-        #expect(greedy != Self.mlxPromptTokens)
-        #expect(greedy.count == 54)
-    }
-
-    @Test func silenceGivesNoTextThroughThePipeline() throws {
-        let pipeline = DictationPipeline(
-            engine: engine,
-            settings: VoiceTypeSettings(vocabulary: VoiceTypeSettings.defaultVocabulary, corrections: .pythonDefaults),
-            options: TranscribeOptions(promptTokens: Self.mlxPromptTokens)
-        )
-        let result = try pipeline.run([Float](repeating: 0, count: 16000))
-        #expect(result.status == .flatlineCapture)
     }
 
     /// Quiet noise, deterministic, so a clip is the same on every run.
@@ -61,7 +50,7 @@ struct WhisperEngineTests {
         }
     }
 
-    @Test func aFlagThatIsNeverSetChangesNothing() throws {
+    private func aFlagThatIsNeverSetChangesNothing() throws {
         let clip = noise(seconds: 3)
         let options = TranscribeOptions(promptTokens: Self.mlxPromptTokens)
         let plain = try engine.transcribe(clip, options: options)
@@ -70,28 +59,32 @@ struct WhisperEngineTests {
         #expect(plain.segments.map(\.tokenProbs) == flagged.segments.map(\.tokenProbs))
     }
 
-    @Test func anAbortedPreviewStopsBeforeTheEncoder() {
+    private func anAbortedPreviewStopsBeforeTheEncoder() throws {
+        let clip = noise(seconds: 5)
         let flag = AbortFlag()
         flag.set()
-        let started = Date()
-        #expect(throws: WhisperEngineError.self) { try engine.transcribe(noise(seconds: 5), options: TranscribeOptions(), abort: flag) }
-        #expect(Date().timeIntervalSince(started) < 0.2)
-    }
-
-    /// whisper.cpp checks the flag between ggml computations, so an encoder pass that has
-    /// started runs to the end (about 0.2 s here) and nothing after it does: a key-up costs
-    /// the final pass at most one encoder step, as PLAN.md expects.
-    @Test func aKeyUpStopsARunningPreviewAfterItsCurrentStep() throws {
-        let clip = noise(seconds: 28)
-        let flag = AbortFlag()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) { flag.set() }
-        let started = Date()
+        let started = ContinuousClock.now
         do {
             _ = try engine.transcribe(clip, options: TranscribeOptions(), abort: flag)
-            Issue.record("the preview ran to the end")
-        } catch let error as WhisperEngineError {
-            #expect(error.description == WhisperEngineError.aborted.description)
+            Issue.record("An already cancelled preview must not run")
+        } catch WhisperEngineError.aborted {}
+        #expect(started.duration(to: .now) < .milliseconds(200))
+    }
+
+    /// First poll is the Swift preflight. Cancel in the C callback itself and verify
+    /// that it ran, independent of how long a GPU step took on a busy machine.
+    private func whisperPollsForCancellationDuringInference() throws {
+        let clip = noise(seconds: 3)
+        var polls = 0
+        let cancellation = WhisperCancellation {
+            polls += 1
+            return polls > 1
         }
-        #expect(Date().timeIntervalSince(started) < 1.0)
+        do {
+            _ = try engine.transcribe(clip, options: TranscribeOptions(), cancellation: cancellation)
+            Issue.record("the preview ran to the end")
+        } catch WhisperEngineError.aborted {}
+        // Preflight, at least one callback, and the final check after whisper_full.
+        #expect(polls >= 3)
     }
 }

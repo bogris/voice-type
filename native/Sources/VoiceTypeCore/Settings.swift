@@ -22,6 +22,23 @@ public enum VoiceTypePaths {
     }
 }
 
+/// Cheap preflight for the Mac installer's pinned q8_0 file. CLI models can be
+/// different sizes. The installer verifies the complete SHA-256 before replacing it.
+public enum LocalWhisperModel {
+    public static func isAvailable(at url: URL = VoiceTypePaths.defaultModel) -> Bool {
+        isAvailable(at: url, expectedSize: 874_188_075)
+    }
+
+    static func isAvailable(at url: URL, expectedSize: Int) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, values.fileSize == expectedSize,
+              let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        // GGML magic in little-endian order.
+        return (try? file.read(upToCount: 4)) == Data([0x6c, 0x6d, 0x67, 0x67])
+    }
+}
+
 /// The parts of settings.json the pipeline reads. Read-only: phase 1a never writes it.
 public struct VoiceTypeSettings {
     /// The word list as voice-type.py iterates it.

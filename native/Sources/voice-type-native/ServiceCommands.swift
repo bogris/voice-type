@@ -97,8 +97,8 @@ struct ServiceCommands {
     /// Opens one of the running app's windows. Nothing happens if it isn't running.
     func show() {
         let what = options.positional.first ?? "settings"
-        guard ["settings", "words", "permissions", "history"].contains(what) else {
-            fail("show takes settings, words, permissions or history, not \(what)")
+        guard ["settings", "shortcuts", "transcription", "words", "permissions", "history"].contains(what) else {
+            fail("show takes settings, shortcuts, transcription, words, permissions or history, not \(what)")
         }
         NativeApp.requestShow(what)
         // The notification is delivered asynchronously; give it a moment before exiting.

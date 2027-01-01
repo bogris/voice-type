@@ -3,6 +3,7 @@ import Foundation
 /// The speech engine as the controller and finaliser use it. InferenceWorker is the real one.
 public protocol Transcribing: AnyObject, Sendable {
     var modelState: InferenceWorker.ModelState { get }
+    var supportsPreviews: Bool { get }
     func load(completion: @escaping (Result<Void, Error>) -> Void)
     func run<T>(_ body: @escaping (DictationEngine, (String?) -> [Int32]) throws -> T) throws -> T
     func preview(_ samples: [Float], prompt: String?, completion: @escaping (Transcript?) -> Void)
@@ -27,6 +28,7 @@ public protocol PillPresenting: AnyObject, Sendable {
     func showRecording(_ preview: String)
     /// The last seconds before the 120 s cap.
     func showSecondsLeft(_ seconds: Int)
+    func showError(_ text: String)
     func showProcessing(_ preview: String)
     func showDone(words: Int)
     /// Words and screenshots pasted, for a dictation with screen marks.
@@ -114,13 +116,13 @@ public struct FinaliseOutcome: Equatable, Sendable {
 public final class Finaliser: @unchecked Sendable {
     public static let mode = "final_only"
     /// What a recording's "engine" field says.
-    public static let engineName = "whisper.cpp b5454 ggml-large-v3-turbo-q8_0"
+    public static let engineName = "whisper.cpp b5907 ggml-large-v3-turbo-q8_0"
 
     private let transcriber: Transcribing
     private let pill: PillPresenting
     private let paster: Pasting
     private let archive: RecordingArchive
-    private let history: TranscriptionHistory
+    let history: TranscriptionHistory
     private let log: (String) -> Void
     private let now: () -> Double
     /// The clipboard notice shows once per run; after that the log and the permissions
@@ -182,7 +184,7 @@ public final class Finaliser: @unchecked Sendable {
             }
             if gated == .skippedLowLevel {
                 update([("status", .string("skipped_low_level"))])
-                pill.hide()
+                if job.marks == nil { pill.showError("Audio too quiet. Move closer to the microphone or check the source.") }
                 log(String(format: "Skipped near-silent clip: %.2fs rms=%.4f peak=%.4f", levels.durationSec, levels.rms, levels.peak))
                 if let marks = job.marks {
                     log("No words (near-silent clip); pasting \(marks.strokes.count) mark(s) on their own.")
@@ -202,6 +204,7 @@ public final class Finaliser: @unchecked Sendable {
             var transcript: Transcript?
             var promptTokens: [Int32] = []
             var silencePhrase = false
+            var failure: String?
             // Under 0.3 s Whisper isn't asked, and nothing is typed.
             if levels.durationSec >= 0.3 {
                 do {
@@ -220,14 +223,14 @@ public final class Finaliser: @unchecked Sendable {
                     let raw = result.rawTranscript ?? ""
                     let dropped = PythonText.strip(Transcript(segments: result.droppedEnding).text)
                     if !dropped.isEmpty {
-                        log("Dropped \(pythonRepr(dropped)) Whisper added over the silence at the end")
+                        log("Removed a silent ending (\(dropped.count) characters).")
                     }
                     // The loop guard ran on what was left after that.
                     let kept = result.transcript?.text ?? raw
                     let guarded = RepetitionLoopGuard.guardLoops(kept, durationSec: levels.durationSec)
                     if guarded != kept {
-                        log(String(format: "Repetition loop %@: %d words from %.1fs → %@", guarded.isEmpty ? "dropped" : "collapsed",
-                                   PythonText.split(kept).count, levels.durationSec, pythonRepr(guarded)))
+                        log(String(format: "Repetition loop %@: %d words from %.1fs", guarded.isEmpty ? "dropped" : "collapsed",
+                                   PythonText.split(kept).count, levels.durationSec))
                     }
                     text = result.text
                     var fields: [(key: String, value: JSONValue)] = [
@@ -245,14 +248,16 @@ public final class Finaliser: @unchecked Sendable {
                         // Recorded like Python's short-clip skip, with the reason alongside.
                         silencePhrase = true
                         update([("status", .string("skipped_low_level")), ("skip_reason", .string("long_near_silent"))])
-                        pill.hide()
-                        log(String(format: "Skipped near-silent clip: %.2fs rms=%.4f peak=%.4f, and Whisper only heard %@", levels.durationSec, levels.rms, levels.peak, pythonRepr(raw)))
+                        if job.marks == nil { pill.showError("Audio too quiet. Check the input and try again.") }
+                        log(String(format: "Skipped near-silent clip: %.2fs rms=%.4f peak=%.4f", levels.durationSec, levels.rms, levels.peak))
                     } else {
-                        log(String(format: "Transcribed %.1fs → %@", levels.durationSec, pythonRepr(text)))
+                        log(String(format: "Transcribed %.1fs (%d characters)", levels.durationSec, text.count))
                     }
                 } catch {
                     log("Transcription error [\(Self.mode)]: \(error.localizedDescription)")
                     update([("status", .string("transcription_error")), ("error", .string(error.localizedDescription))])
+                    failure = (error as? OpenAITranscriptionError)?.errorDescription
+                        ?? "Couldn’t transcribe. Check Settings → Transcription."
                     text = ""
                 }
             }
@@ -266,10 +271,12 @@ public final class Finaliser: @unchecked Sendable {
                 }
                 // Saved before pasting, so the words survive whatever the paste does.
                 update([("text", .string(text)), ("status", .string("completed"))])
-                do { try history.append(text, mode: Self.mode) } catch {
-                    log("Transcription history save failed: \(error.localizedDescription)")
+                if job.settings.savesHistory {
+                    do { try history.append(text, mode: Self.mode) } catch {
+                        log("Transcription history save failed: \(error.localizedDescription)")
+                    }
                 }
-                log(String(format: "Done (%.2fs) [%@]: %@", elapsed, Self.mode, pythonRepr(text)))
+                log(String(format: "Done (%.2fs) [%@]", elapsed, Self.mode))
                 outcome.words = PythonText.split(text).count
                 if let marks = job.marks {
                     let (paths, images) = loadScreenshots(marks)
@@ -283,13 +290,18 @@ public final class Finaliser: @unchecked Sendable {
                 let (paths, images) = loadScreenshots(marks)
                 update([("screenshots", .strings(paths))])
                 try pasteWithMarks("", images, marks, job: job, outcome: &outcome, timings: &timings)
-            } else if !silencePhrase {
-                pill.hide()
+            } else if !silencePhrase && failure == nil {
+                if levels.durationSec >= 0.33 { pill.showError("No speech detected. Try again.") }
+                else { pill.hide() }
                 log(String(format: "Nothing to paste (%.2fs) [%@].", elapsed, Self.mode))
+            }
+            if let failure {
+                pill.showError(failure + (recordingID == nil ? " Audio not saved." : " Audio saved in History."))
             }
             if outcome.status == "captured" { update([("status", .string("finished_without_text"))]) }
         } catch {
             update([("status", .string("finalization_error")), ("error", .string(error.localizedDescription))])
+            pill.showError("Couldn’t finish dictation. Check History and try again.")
             log("Finalization failed: \(error.localizedDescription)")
         }
         update([("timings", .object(timings))])
@@ -297,7 +309,7 @@ public final class Finaliser: @unchecked Sendable {
     }
 
     private func pasteText(_ text: String, job: FinaliseJob, outcome: inout FinaliseOutcome, timings: inout [(key: String, value: JSONValue)]) throws {
-        log("Injecting into \(pythonRepr(job.target?.name ?? "unknown")): \(pythonRepr(text))")
+        log("Injecting into \(pythonRepr(job.target?.name ?? "unknown")): \(text.count) characters")
         let pasteStarted = now()
         let pasted: PasteOutcome
         do {
@@ -401,7 +413,7 @@ public final class Finaliser: @unchecked Sendable {
             if marks.permissionMissing { pill.showScreenRecordingHint() }
             return
         }
-        log("Injecting into \(pythonRepr(job.target?.name ?? "unknown")): \(pythonRepr(text)) + \(images.count) screenshot(s)")
+        log("Injecting into \(pythonRepr(job.target?.name ?? "unknown")): \(text.count) characters + \(images.count) screenshot(s)")
         let pasteStarted = now()
         let pasted: Paster.SequenceOutcome
         do {

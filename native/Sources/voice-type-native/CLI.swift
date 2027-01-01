@@ -22,7 +22,8 @@ struct CLI {
 
     func loadEngine() -> WhisperEngine {
         do {
-            return try WhisperEngine(modelPath: options.model, useGPU: options.useGPU, threads: options.threads, dtw: options.dtw)
+            return try WhisperEngine(modelPath: options.model, useGPU: options.useGPU, threads: options.threads, dtw: options.dtw,
+                                     language: SettingsFile.load(from: options.settings).transcription.language)
         } catch {
             fail(error.localizedDescription, code: 1)
         }
@@ -30,7 +31,7 @@ struct CLI {
 
     /// The pipeline with the word list and corrections from settings.json.
     func makePipeline(_ engine: WhisperEngine, timed: TimedEngine? = nil) -> DictationPipeline {
-        let settings = VoiceTypeSettings.load(from: options.settings)
+        let settings = SettingsFile.load(from: options.settings).dictation
         let tokens = engine.promptTokens(for: settings.vocabularyPrompt)
         return DictationPipeline(engine: timed ?? engine, settings: settings,
                                  options: TranscribeOptions(promptTokens: tokens, wordTimings: options.wordTimings))
@@ -248,7 +249,7 @@ struct CLI {
     /// Prints the word list prompt's tokens from our tiktoken-style tokenizer and from
     /// whisper.cpp's whisper_tokenize, to show whether they agree.
     func tokens() {
-        let settings = VoiceTypeSettings.load(from: options.settings)
+        let settings = SettingsFile.load(from: options.settings).dictation
         guard let prompt = settings.vocabularyPrompt else {
             print("no word list, so no prompt")
             return

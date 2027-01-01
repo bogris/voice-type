@@ -4,9 +4,9 @@ import Foundation
 /// voice-type.py and appkit_overlay.py. The drawing lives in the app; this decides what to
 /// draw and when, so the timings can be tested.
 ///
-/// REC is red with live bars, "..." is orange with a slow sweep while Whisper runs. A paste
+/// REC is red with live bars, "Transcribing" is orange with a slow sweep while Whisper runs. A paste
 /// that landed turns the pill green with "N words" and a tick that draws itself in 0.12 s,
-/// holds 0.22 s and fades over 0.14 s. A paste that didn't land says "On your clipboard.
+/// holds 0.65 s and fades over 0.14 s. A paste that didn't land says "On your clipboard.
 /// ⌘V to paste" for 1.6 s and goes without a fade, or, when focus wasn't on a text box, what
 /// had it and what to do, for 3 s so there's time to read it. A paste that landed when
 /// macOS wouldn't let the old clipboard be read says so once, for 4 s, and marks drawn
@@ -17,6 +17,7 @@ public enum PillState: String, Sendable {
     case processing
     case done
     case pasteFailed = "paste_failed"
+    case error
     case hint
     /// Pasted, but the old clipboard couldn't be read, so it's gone.
     case clipboardNotKept = "clipboard_not_kept"
@@ -44,7 +45,8 @@ public struct PillAppearance: Equatable, Sendable {
         case .done: label = " \(text)"
         case .pasteFailed: label = " Clipboard"
         case .hint: label = " No screenshots"
-        case .processing: label = " ..."
+        case .processing: label = " Transcribing"
+        case .error: label = " Dictation issue"
         case .clipboardNotKept: label = " Pasted"
         case .recovered: label = " Recovered"
         }
@@ -57,7 +59,7 @@ public struct PillAppearance: Equatable, Sendable {
 /// The parts of the pill that touch AppKit. Called on the main thread only.
 extension PillState {
     /// Feedback that holds without the tick or a fade.
-    var isNotice: Bool { self == .pasteFailed || self == .hint || self == .clipboardNotKept || self == .recovered }
+    var isNotice: Bool { self == .error || self == .pasteFailed || self == .hint || self == .clipboardNotKept || self == .recovered }
 }
 
 public protocol PillSurface: AnyObject {
@@ -81,7 +83,7 @@ public final class PillController {
     public static let barCount = 7
     public static let barMinHeight = 3.0
     public static let barMaxHeight = 20.0
-    public static let doneHoldSeconds = 0.22
+    public static let doneHoldSeconds = 0.65
     public static let failureHoldSeconds = 1.6
     /// The focus miss says more than "On your clipboard", so it stays up longer.
     public static let focusMissHoldSeconds = 3.0
@@ -123,6 +125,10 @@ public final class PillController {
     }
     public func showProcessing(_ preview: String = "") { show(.processing, preview) }
 
+    public func showError(_ text: String) {
+        show(.error, text, hold: Self.clipboardNoticeHoldSeconds)
+    }
+
     public func showDone(words: Int) {
         show(.done, "\(words) word\(words == 1 ? "" : "s")")
     }
@@ -138,7 +144,7 @@ public final class PillController {
     }
 
     /// Marks were drawn without Screen Recording, so the words went in alone.
-    public func showScreenRecordingHint() { show(.hint, "Allow Voice Type Native under Screen Recording in System Settings") }
+    public func showScreenRecordingHint() { show(.hint, "Allow Voice Type Native under Screen Recording in System Settings", hold: Self.clipboardNoticeHoldSeconds) }
 
     /// With `miss`, says what had focus instead of a text box, in the log's words.
     public func showPasteFailed(_ miss: FocusMiss? = nil) {
@@ -172,8 +178,8 @@ public final class PillController {
         state = newState
         lastText = text
         let feedback = newState == .done || newState.isNotice
+        reducedMotion = reduceMotion()
         if feedback {
-            reducedMotion = reduceMotion()
             feedbackStarted = now()
             barHeights = [Double](repeating: Self.barMinHeight, count: Self.barCount)
         }
@@ -218,6 +224,11 @@ public final class PillController {
     /// last bit of audio, which drives the REC bars.
     public func animationFrame(level: Double, time t: Double) {
         guard isVisible, let state else { return }
+        if reducedMotion && state != .done {
+            let height = state == .rec ? Self.barMinHeight + min(1, max(0, level * 14)) * 14 : Self.barMinHeight
+            surface.setBarHeights(Array(repeating: height, count: Self.barCount), color: PillAppearance(state: state, text: "").color)
+            return
+        }
         switch state {
         case .done:
             surface.setCheckProgress(reducedMotion ? 1 : min(1, (now() - feedbackStarted) / Self.tickDrawSeconds))
@@ -236,7 +247,7 @@ public final class PillController {
                 let target = Self.barMinHeight + (Self.barMaxHeight - Self.barMinHeight) * wave * 0.55
                 barHeights[i] = barHeights[i] * 0.6 + target * 0.4
             }
-        case .pasteFailed, .hint, .clipboardNotKept, .recovered:
+        case .error, .pasteFailed, .hint, .clipboardNotKept, .recovered:
             barHeights = [Double](repeating: Self.barMinHeight, count: Self.barCount)
         }
         surface.setBarHeights(barHeights, color: PillAppearance(state: state, text: "").color)

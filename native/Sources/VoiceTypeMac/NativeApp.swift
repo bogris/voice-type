@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import Synchronization
 import SwiftUI
 import VoiceTypeCore
@@ -13,6 +12,9 @@ import VoiceTypeWhisper
 /// main thread. Nothing slow runs on the tap thread or the main thread.
 public final class NativeApp: NSObject, NSApplicationDelegate {
     public static func run() -> Never {
+        // whisper.cpp b5907 polls Metal residency every 5 ms, even while idle.
+        // Leave buffer residency to Metal. Keep GPU compute and the loaded model.
+        setenv("GGML_METAL_NO_RESIDENCY", "1", 0)
         let app = NSApplication.shared
         let delegate = NativeApp()
         app.delegate = delegate
@@ -24,16 +26,19 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
     private let logFile = LogFile()
     private let lock = InstanceLock()
     private let history = RestartHistory()
+    private let launchedAt = Date()
+    private let transcripts = TranscriptionHistory(url: VoiceTypePaths.historyFile)
     private let launchControl = ProcessLaunchControl()
     private let controllerQueue = DispatchQueue(label: "voice-type.controller", qos: .userInteractive)
     private let statusQueue = DispatchQueue(label: "voice-type.status", qos: .utility)
     private let housekeeping = DispatchQueue(label: "voice-type.housekeeping", qos: .utility)
     private let catalog = CoreAudioCatalog()
-    private var microphonePermissionGate = MicrophonePermissionGate()
+    private let microphonePermissionGate = MicrophonePermissionGate()
     /// Saving and transcribing, one dictation at a time. Recovery and History's "Transcribe
     /// again" use it too, so they never overlap a dictation's own finalisation.
     private let finaliseQueue = DispatchQueue(label: "voice-type.finalise", qos: .userInitiated)
     private var menu: StatusMenu!
+    private let activeEngine = SettingsFile.load().transcription
     // The windows, built when first opened and let go when closed (main thread).
     private let settingsWindow: HostedWindow
     private var settingsModel: SettingsModel?
@@ -72,7 +77,6 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
     private var readySince: Double?
     /// On statusQueue: who holds macOS Secure Input, which keeps every key from the tap.
     private var secureInput = SecureInputWatch()
-    private var historyCleared = false
 
     /// launchd only sets XPC_SERVICE_NAME on the process it started, so this tells a managed
     /// run from one opened by hand (Python's restart_supervisor_active).
@@ -85,7 +89,7 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
     override init() {
         // The views are made when a window opens, from whichever model is current then.
         var app: NativeApp?
-        settingsWindow = HostedWindow(title: "Voice Type Native Settings", size: NSSize(width: 520, height: 500), minSize: NSSize(width: 460, height: 400),
+        settingsWindow = HostedWindow(title: "Voice Type Native Settings", size: SettingsView.size, minSize: SettingsView.minimum,
                                       autosaveName: "VoiceTypeNativeSettings") { AnyView(SettingsView(model: app!.settingsModel!)) }
         historyWindow = HostedWindow(title: "Voice Type Native History", size: NSSize(width: 680, height: 560), minSize: NSSize(width: 520, height: 360),
                                      autosaveName: "VoiceTypeNativeHistory") { AnyView(HistoryView(model: app!.historyModel!)) }
@@ -112,16 +116,18 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         log("=== voice-type-native started === pid=\(getpid()) version=\(version) supervised=\(supervised ? "True" : "False") log=\(logFile.url.path)")
         log("Clipboard access for this app: \(GeneralPasteboard.accessBehavior). Permissions: \(Permission.summary.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
         installSignalHandlers()
+        installEditingMenu()
         menu = StatusMenu(actions: StatusMenu.Actions(
             chooseMicrophone: { [weak self] in self?.chooseMicrophone($0) },
             setEnabled: { [weak self] on in self?.onController { $0.setEnabled(on) } },
             showPermissions: { [weak self] in self?.showSettings(.permissions) },
             showSettings: { [weak self] in self?.showSettings() },
             showHistory: { [weak self] in self?.showHistory() },
-            openLog: { [weak self] in self?.openLog() },
+            showTranscription: { [weak self] in self?.showSettings(.transcription) },
+            showShortcuts: { [weak self] in self?.showSettings(.shortcuts) },
             tryAgain: { [weak self] in self?.tryAgain() },
             quit: { [weak self] in self?.quit() }
-        ), catalog: catalog)
+        ), catalog: catalog, engine: activeEngine)
         publish(nil)
         tryLock()
     }
@@ -203,7 +209,7 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(forName: Self.showNotification, object: nil, queue: .main) { [weak self] note in
             self?.show(note.object as? String ?? "settings")
         }
-        repeating(every: 2, on: housekeeping) { [weak self] in self?.noteHealth() }
+        noteHealth()
         if Permission.microphone.state != "allowed" {
             startDictation()
             return
@@ -231,12 +237,6 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
     private func startDictation() {
         guard !dictationStarted, lock.isHeld else { return }
         switch microphonePermissionGate.next(state: Permission.microphone.state) {
-        case .request:
-            setAppState(("waiting_for_microphone", "Allow Microphone in Settings > Permissions"))
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                DispatchQueue.main.async { self?.startDictation() }
-            }
-            return
         case .wait:
             setAppState(("waiting_for_microphone", "Allow Microphone in Settings > Permissions"))
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startDictation() }
@@ -292,41 +292,47 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
 
     /// Ready for a minute: earlier failed restarts no longer count towards the backoff.
     private func noteHealth() {
-        statusQueue.async { [self] in
+        statusQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
             let healthy = lock.isHeld && appState == nil && ["idle", "recording", "finalising"].contains(status.state) && status.modelStatus == "ready"
-            guard healthy else {
-                readySince = nil
-                return
-            }
             let now = ProcessInfo.processInfo.systemUptime
-            guard let since = readySince else {
-                readySince = now
-                return
-            }
-            if now - since >= 60 && !historyCleared {
-                historyCleared = true
-                if !history.recent().isEmpty {
-                    history.clear()
-                    logFile.log("Ready for a minute; earlier restarts no longer count towards the backoff.")
+            if !healthy {
+                readySince = nil
+            } else if let since = readySince {
+                if now - since >= 60 {
+                    if !history.recent().isEmpty {
+                        history.clear()
+                        logFile.log("Ready for a minute; earlier restarts no longer count towards the backoff.")
+                    }
+                    return
                 }
+            } else {
+                readySince = now
             }
+            noteHealth()
         }
     }
+
     private func buildController() {
         let log: @Sendable (String) -> Void = { [logFile] in logFile.log($0) }
         let uptime: () -> Double = { ProcessInfo.processInfo.systemUptime }
         let recorder = Recorder(catalog: catalog, factory: CoreAudioStreamFactory(), log: log)
         self.recorder = recorder
-        let provider = SettingsFile.load().transcriptionProvider
+        let configuration = activeEngine
         let worker = InferenceWorker(makeEngine: {
-            if provider == .openai {
+            if configuration.provider == .openai {
                 log("Using OpenAI gpt-live-transcribe; audio is uploaded after key release.")
-                return OpenAITranscriptionEngine(apiKey: { try OpenAIKeychain.load() })
+                return OpenAITranscriptionEngine(language: configuration.language, apiKey: {
+                    guard SettingsFile.load().transcription.provider == .openai else {
+                        throw OpenAITranscriptionError.consentRequired
+                    }
+                    return try OpenAIKeychain.load()
+                })
             }
             let path = VoiceTypePaths.defaultModel.path
-            guard FileManager.default.fileExists(atPath: path) else { throw ModelFileMissing(path: path) }
+            guard LocalWhisperModel.isAvailable() else { throw ModelFileMissing(path: path) }
             log("Loading final model 'large-v3-turbo' with whisper.cpp on Metal (\(path))...")
-            let engine = try WhisperEngine(modelPath: path)
+            let engine = try WhisperEngine(modelPath: path, language: configuration.language)
             // Half a second of silence, as MlxWhisperModel.warm() did, so the first
             // dictation doesn't pay for Metal's setup.
             let started = uptime()
@@ -338,25 +344,30 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
             // markers: about 1 GB more, only from the first captured mark until 5 minutes after
             // the last (or a wake), and never with "marker_timings": "rough".
             let path = VoiceTypePaths.defaultModel.path
+            guard LocalWhisperModel.isAvailable() else { throw ModelFileMissing(path: path) }
             log("Loading the word timing model for screen marks (whisper.cpp DTW)...")
-            let engine = try WhisperEngine(modelPath: path, dtw: true)
+            let engine = try WhisperEngine(modelPath: path, dtw: true, language: configuration.language)
             let started = uptime()
             _ = try engine.transcribe([Float](repeating: 0, count: sampleRate / 2), options: TranscribeOptions(wordTimings: true))
             log(String(format: "Word timing model loaded in %.0f ms, warmed in %.0f ms.", engine.loadMilliseconds, (uptime() - started) * 1000))
             return engine
-        }, log: log)
+        }, inferenceQoS: configuration.provider == .whisper ? .background : .userInitiated, log: log)
         let meetingRecorder = Recorder(catalog: SystemAudioCatalog(), factory: SystemAudioStreamFactory(), log: log)
         let pill = MainThreadPill(level: { max(recorder.level, meetingRecorder.level) })
         let paster = Paster(pasteboard: GeneralPasteboard(), environment: MacPasteEnvironment(), now: uptime,
                             sleep: { Thread.sleep(forTimeInterval: $0) }, log: log)
         let archive = RecordingArchive(directory: VoiceTypePaths.recordingsDirectory)
-        let history = TranscriptionHistory(url: VoiceTypePaths.historyFile)
-        let recovery = DictationRecovery(archive: archive, history: history, transcriber: worker, log: log)
+        let history = transcripts
+        let recovery = DictationRecovery(archive: archive, history: history, transcriber: worker, makeLocalEngine: {
+            let path = VoiceTypePaths.defaultModel.path
+            guard LocalWhisperModel.isAvailable() else { throw ModelFileMissing(path: path) }
+            return try WhisperEngine(modelPath: path, language: configuration.language)
+        }, log: log)
         self.archive = archive
         self.recovery = recovery
         let finaliser = Finaliser(transcriber: worker, pill: pill, paster: paster, archive: archive, history: history, log: log, now: uptime)
         let readiness = MicrophoneReadiness(probe: CoreAudioProbe(catalog: catalog), now: uptime, sleep: { Thread.sleep(forTimeInterval: $0) }, log: log)
-        let ports = DictationController.Ports(
+        var ports = DictationController.Ports(
             recorder: recorder, transcriber: worker, readiness: readiness, pill: pill, finaliser: finaliser,
             frontmostApp: {
                 NSWorkspace.shared.frontmostApplication.map { TargetApp(pid: $0.processIdentifier, name: $0.localizedName ?? "unknown") }
@@ -375,6 +386,11 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
             meetingRecorder: meetingRecorder,
             recovered: { [weak self] found in DispatchQueue.main.async { self?.noteRecovered(found) } }
         )
+        ports.modelAvailable = { LocalWhisperModel.isAvailable() }
+        ports.thermalPressure = {
+            let state = ProcessInfo.processInfo.thermalState
+            return state == .serious || state == .critical
+        }
         controller = DictationController(ports: ports)
     }
 
@@ -541,7 +557,10 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         }
         writeFinalStatus("stopped")
         logFile.flush()
-        exit(75)
+        // The long-lived worker keeps a Metal context even at idle. Running ggml's
+        // global destructors before that context is freed aborts the process. Once
+        // status and logs are flushed, let macOS reclaim the worker and device together.
+        _exit(75)
     }
 
     private func quitNow(_ why: String) -> Never {
@@ -550,7 +569,7 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         tap?.stop()
         writeFinalStatus("stopped")
         logFile.flush()
-        exit(0)
+        _exit(0)
     }
 
     private func quit() {
@@ -592,6 +611,22 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         onController { $0.whenIdle("Restarting") { self.exitForRestart() } }
     }
 
+    // Accessory apps have no default Edit menu. Let the first responder handle
+    // standard shortcuts in text fields, including the secure API key field.
+    private func installEditingMenu() {
+        let bar = NSMenu()
+        let edit = NSMenu(title: "Edit")
+        bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        NSApp.mainMenu = bar
+    }
+
     // MARK: Windows
 
     static let showNotification = Notification.Name("com.mikerosoft.voice-type-native.show")
@@ -605,6 +640,8 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         switch what {
         case "history": showHistory()
         case "words": showSettings(.words)
+        case "shortcuts": showSettings(.shortcuts)
+        case "transcription": showSettings(.transcription)
         case "permissions": showSettings(.permissions)
         default: showSettings(Permission.missing.contains(where: \.isRequired) ? .permissions : .general)
         }
@@ -629,7 +666,7 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
             openLog: { [weak self] in self?.openLog() },
             openDataFolder: { NSWorkspace.shared.open(VoiceTypePaths.dataDirectory) },
             restart: { [weak self] in self?.restartWhenIdle("Restart requested from the settings window; restarting once idle.") }
-        ), catalog: catalog)
+        ), catalog: catalog, engine: activeEngine)
     }
 
     private func showHistory() {
@@ -643,7 +680,20 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
                     }
                 },
                 retranscribe: { [weak self] id, done in self?.transcribeAgain(id, done) },
-                fix: { [weak self] id, text, done in self?.saveFix(id, text, done) }
+                fix: { [weak self] id, text, done in self?.saveFix(id, text, done) },
+                delete: { [weak self] item, done in
+                    guard let self else { return }
+                    let archive = self.archive ?? RecordingArchive(directory: VoiceTypePaths.recordingsDirectory)
+                    self.finaliseQueue.async {
+                        do {
+                            try DictationHistory.delete(item, archive: archive, history: self.transcripts, launchedAt: self.launchedAt)
+                            DispatchQueue.main.async { done(true) }
+                        } catch {
+                            self.log("Couldn’t delete history: \(error.localizedDescription)")
+                            DispatchQueue.main.async { done(false) }
+                        }
+                    }
+                }
             ))
             historyModel = model
             model.reload()
@@ -685,11 +735,11 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
 
     private func saveFix(_ id: String, _ text: String, _ done: @escaping (Bool) -> Void) {
         let archive = self.archive ?? RecordingArchive(directory: VoiceTypePaths.recordingsDirectory)
-        housekeeping.async { [weak self] in
+        finaliseQueue.async { [weak self] in
             var saved = true
             do {
                 try DictationLabels.save(text, for: id, archive: archive)
-                self?.log("Fixed \(id) as \(pythonRepr(text)); kept a copy in labelled/.")
+                self?.log("Fixed \(id) and kept a copy in labelled/.")
             } catch {
                 saved = false
                 self?.log("Couldn't save the fix for \(id): \(error.localizedDescription)")
@@ -730,7 +780,10 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
                 do { try settings.save() } catch { self.log("Settings save failed: \(error.localizedDescription)") }
             }
             let saved = SettingsFile.load()
-            DispatchQueue.main.async { self.tap?.updateShortcuts(saved.shortcuts) }
+            DispatchQueue.main.async {
+                self.tap?.updateShortcuts(saved.shortcuts)
+                self.menu?.shortcuts = saved.shortcuts
+            }
             if let then { DispatchQueue.main.async { then(saved) } }
         }
     }
@@ -755,6 +808,10 @@ public final class NativeApp: NSObject, NSApplicationDelegate {
         housekeeping.async { [weak self] in
             guard let self else { return }
             var settings = SettingsFile.load()
+            guard !settings.isUnreadable else {
+                DispatchQueue.main.async { self.showSettings(.general) }
+                return
+            }
             guard settings.microphoneName != name else { return }
             self.log("Input device switching to '\(name.isEmpty ? "System Default" : name)'...")
             settings.set("microphone_name", .string(name))

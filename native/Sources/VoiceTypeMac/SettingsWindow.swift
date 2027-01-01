@@ -7,7 +7,19 @@ import VoiceTypeCore
 /// settings.json through `Actions.update`, which the app runs on one queue, so the window and
 /// the menu can't overwrite each other's edits.
 final class SettingsModel: ObservableObject {
-    enum Tab: Hashable { case general, words, permissions }
+    enum Tab: String, CaseIterable {
+        case general = "General", shortcuts = "Shortcuts", transcription = "Transcription", words = "Words", permissions = "Permissions"
+
+        var symbol: String {
+            switch self {
+            case .general: "slider.horizontal.3"
+            case .shortcuts: "keyboard"
+            case .transcription: "waveform"
+            case .words: "text.book.closed"
+            case .permissions: "lock.shield"
+            }
+        }
+    }
 
     struct Actions {
         var setEnabled: (Bool) -> Void
@@ -72,9 +84,12 @@ final class SettingsModel: ObservableObject {
 
     @Published var tab: Tab = .general
     @Published var dictationOn = true
+    @Published var canToggleDictation = false
+    @Published var unreadableSettings = false
     @Published var microphone = ""
     @Published var microphones: [Microphone] = []
-    @Published var keepRecordings = true
+    @Published var savesHistory = true
+    @Published var keepRecordings = false
     @Published var drawOnScreen = true
     struct MeetingApp: Identifiable {
         var id: String
@@ -88,7 +103,13 @@ final class SettingsModel: ObservableObject {
     @Published var shortcutMessage = ""
     @Published var meetingApp = ""
     @Published var meetingApps: [MeetingApp] = []
-    @Published var provider = SettingsFile.TranscriptionProvider.whisper
+    let activeEngine: TranscriptionConfiguration
+    @Published var selection: TranscriptionConfiguration
+    @Published var statusText = "Starting"
+    @Published var missingModel = false
+    @Published var applying = false
+    @Published var applyError = ""
+    @Published var savedShortcuts = ShortcutConfiguration.defaults
     @Published var hasSavedAPIKey: Bool?
     @Published var apiKey = ""
     @Published var keyMessage = ""
@@ -97,7 +118,9 @@ final class SettingsModel: ObservableObject {
     @Published var corrections: [Correction] = []
     @Published var permissions: [PermissionRow] = []
 
-    init(actions: Actions, catalog: AudioDeviceCatalog) {
+    init(actions: Actions, catalog: AudioDeviceCatalog, engine: TranscriptionConfiguration) {
+        activeEngine = engine
+        selection = engine
         self.actions = actions
         self.catalog = catalog
     }
@@ -105,11 +128,12 @@ final class SettingsModel: ObservableObject {
     /// Fills the window from settings.json and the app's status, when it opens.
     func reload(status: NativeStatus) {
         let file = SettingsFile.load()
-        provider = file.transcriptionProvider
-        refreshAPIKeyStatus()
+        unreadableSettings = file.isUnreadable
         shortcuts = file.shortcuts
+        savedShortcuts = file.shortcuts
         meetingApp = file.meetingAppBundleID
         refreshMeetingApps()
+        savesHistory = file.savesHistory
         keepRecordings = file.audioRecordingEnabled
         drawOnScreen = file.drawOnScreenEnabled
         accurateMarkers = file.markerTimings == .accurate
@@ -120,6 +144,9 @@ final class SettingsModel: ObservableObject {
     }
 
     func update(status: NativeStatus) {
+        statusText = StatusMenu.describe(status)
+        canToggleDictation = ["idle", "recording", "finalising"].contains(status.state)
+        missingModel = status.state == "needs_model"
         dictationOn = status.enabled
         if microphone.caseInsensitiveCompare(status.preferredMicrophone) != .orderedSame {
             microphone = status.preferredMicrophone
@@ -180,7 +207,7 @@ final class SettingsModel: ObservableObject {
             let kind: HotkeyState.EventKind = event.type == .keyDown ? .keyDown : event.type == .keyUp ? .keyUp : .flagsChanged
             switch self.shortcutRecorder.handle(kind, keycode: Int64(event.keyCode), flags: UInt64(event.modifierFlags.rawValue)) {
             case .waiting: break
-            case .invalid: self.shortcutMessage = "Use a function key or combine a key with Command, Option or Control. Escape cancels."
+            case .invalid: self.shortcutMessage = "Choose a function key or a modified key. Common editing shortcuts are reserved. Escape cancels."
             case .cancelled:
                 self.stopShortcutRecording()
                 self.shortcutMessage = "Shortcut recording cancelled."
@@ -196,6 +223,7 @@ final class SettingsModel: ObservableObject {
     func stopShortcutRecording() {
         if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor); self.shortcutMonitor = nil }
         if let focusObserver { NotificationCenter.default.removeObserver(focusObserver); self.focusObserver = nil }
+        if recordingShortcut != nil { shortcutMessage = "" }
         recordingShortcut = nil
         actions.setShortcutRecording(false)
     }
@@ -214,6 +242,7 @@ final class SettingsModel: ObservableObject {
         }
         let selected = shortcuts
         actions.update({ $0.setNative("shortcuts", selected.json) }, { [weak self] saved in
+            self?.savedShortcuts = saved.shortcuts
             self?.shortcutMessage = saved.shortcuts == selected ? "Shortcuts saved. No restart needed." : "Could not save shortcuts."
         })
     }
@@ -241,10 +270,20 @@ final class SettingsModel: ObservableObject {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }
 
-    func chooseProvider(_ provider: SettingsFile.TranscriptionProvider) {
-        self.provider = provider
-        if provider == .openai { refreshAPIKeyStatus() }
-        actions.update({ $0.setNative("transcription_provider", .string(provider.rawValue)) }, nil)
+    func applyEngine() {
+        let next = selection
+        let restart = actions.restart
+        applying = true
+        applyError = ""
+        saveWordsNow()
+        actions.update({ next.save(in: &$0) }, { [weak self] saved in
+            guard saved.transcription == next else {
+                self?.applying = false
+                self?.applyError = "Couldn’t save changes. Check the data folder and try again."
+                return
+            }
+            restart()
+        })
     }
 
     func refreshAPIKeyStatus() { hasSavedAPIKey = OpenAIKeychain.hasSavedKey() }
@@ -268,14 +307,40 @@ final class SettingsModel: ObservableObject {
         } catch { keyMessage = "Could not remove the API key from Keychain." }
     }
 
+    func setHistory(_ on: Bool) {
+        storageError = ""
+        savesHistory = on
+        if !on { keepRecordings = false }
+        actions.update({ file in
+            file.setNative("save_history", .bool(on))
+            if !on { file.set("audio_recording_enabled", .bool(false)) }
+        }, { [weak self] saved in
+            if saved.savesHistory != on {
+                self?.savesHistory = saved.savesHistory
+                self?.keepRecordings = saved.audioRecordingEnabled
+                self?.storageError = "Couldn’t update history. Check access to the data folder."
+            }
+        })
+    }
+
+    @Published var storageError = ""
+
     func setKeepRecordings(_ on: Bool) {
+        storageError = ""
         keepRecordings = on
-        actions.update({ $0.set("audio_recording_enabled", .bool(on)) }, nil)
+        actions.update({ $0.set("audio_recording_enabled", .bool(on)) }, { [weak self] saved in
+            self?.keepRecordings = saved.audioRecordingEnabled
+            if saved.audioRecordingEnabled != on { self?.storageError = "Couldn’t change audio retention. Check the data folder." }
+        })
     }
 
     func setDrawOnScreen(_ on: Bool) {
+        storageError = ""
         drawOnScreen = on
-        actions.update({ $0.set("draw_on_screen_enabled", .bool(on)) }, nil)
+        actions.update({ $0.set("draw_on_screen_enabled", .bool(on)) }, { [weak self] saved in
+            self?.drawOnScreen = saved.drawOnScreenEnabled
+            if saved.drawOnScreenEnabled != on { self?.storageError = "Couldn’t change drawing. Check the data folder." }
+        })
     }
 
     func setAccurateMarkers(_ accurate: Bool) {
@@ -352,26 +417,74 @@ final class SettingsModel: ObservableObject {
 
     func openLog() { actions.openLog() }
     func openDataFolder() { actions.openDataFolder() }
-    func restart() { actions.restart() }
+    func restart() {
+        saveWordsNow()
+        let restart = actions.restart
+        actions.update({ _ in }, { _ in restart() })
+    }
 }
 
 struct SettingsView: View {
+    static let size = NSSize(width: 764, height: 656)
+    static let minimum = NSSize(width: 704, height: 468)
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        TabView(selection: $model.tab) {
-            GeneralSettings(model: model)
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag(SettingsModel.Tab.general)
-            WordSettings(model: model)
-                .tabItem { Label("Words", systemImage: "text.book.closed") }
-                .tag(SettingsModel.Tab.words)
-            PermissionSettings(model: model)
-                .tabItem { Label("Permissions", systemImage: "lock.shield") }
-                .tag(SettingsModel.Tab.permissions)
+        NavigationSplitView {
+            List(SettingsModel.Tab.allCases, id: \.self, selection: $model.tab) { tab in
+                Label(tab.rawValue, systemImage: tab.symbol)
+                    .badge(tab == .permissions ? model.permissions.filter { $0.permission.isRequired && !$0.satisfied }.count : 0)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 168, ideal: 190, max: 250)
+            .safeAreaInset(edge: .bottom, alignment: .leading) {
+                Button { model.tab = .transcription } label: {
+                    Label(model.activeEngine.title, systemImage: model.activeEngine.provider == .openai ? "cloud" : "desktopcomputer")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Active transcription provider")
+                .padding()
+            }
+        } detail: {
+            Group {
+                switch model.tab {
+                case .general: GeneralSettings(model: model)
+                case .shortcuts: ShortcutSettings(model: model)
+                case .transcription: TranscriptionSettings(model: model)
+                case .words: WordSettings(model: model)
+                case .permissions: PermissionSettings(model: model)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(model.tab.rawValue)
+            .navigationSubtitle(model.statusText)
         }
-        .padding(.top, 8)
-        .frame(minWidth: 460, minHeight: 400)
+        .frame(minWidth: Self.minimum.width, minHeight: Self.minimum.height)
+        .disabled(model.unreadableSettings)
+        .safeAreaInset(edge: .top) {
+            if model.unreadableSettings {
+                HStack {
+                    Label("Can’t read settings.json. Your file is unchanged. Repair it and reopen Settings to make changes.", systemImage: "exclamationmark.triangle")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Open Data Folder") { model.openDataFolder() }
+                }
+                .padding()
+            }
+        }
+        .onChange(of: model.shortcutMessage) { announce(model.shortcutMessage) }
+        .onChange(of: model.keyMessage) { announce(model.keyMessage) }
+        .onChange(of: model.storageError) { announce(model.storageError) }
+        .onChange(of: model.tab) {
+            if model.recordingShortcut != nil { model.stopShortcutRecording() }
+            model.apiKey = ""
+        }
+    }
+
+    private func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        AccessibilityNotification.Announcement(message).post()
     }
 }
 
@@ -382,115 +495,199 @@ private struct GeneralSettings: View {
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: Binding(get: { model.dictationOn }, set: { model.setDictationOn($0) })) {
-                    HStack(spacing: 4) {
-                        Text("Dictation")
-                        InfoButton(text: "Hold your microphone shortcut and speak; let go to type it. While it's off, those keys work as normal.")
+                Toggle(isOn: Binding(get: { model.dictationOn }, set: model.setDictationOn)) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Dictation").fontWeight(.medium)
+                        Text("Hold \(model.savedShortcuts.microphoneTitle) to speak. Release to paste.")
+                            .foregroundStyle(.secondary).font(.callout)
                     }
                 }
-                Picker("Microphone", selection: Binding(get: { model.microphone }, set: { model.chooseMicrophone($0) })) {
+                .disabled(!model.canToggleDictation)
+                Picker("Microphone", selection: Binding(get: { model.microphone }, set: model.chooseMicrophone)) {
                     ForEach(model.microphones) { Text($0.title).tag($0.name) }
                 }
             }
             Section {
-                HStack {
-                    Text("Microphone")
-                    Spacer()
-                    Text(model.shortcuts.microphone.title).foregroundStyle(.secondary)
-                    Button(model.recordingShortcut == false ? "Press shortcut…" : "Record Shortcut") { model.beginShortcutRecording(meeting: false) }
-                }
-                HStack {
-                    Text("Meeting audio")
-                    Spacer()
-                    Text(model.shortcuts.meeting.title).foregroundStyle(.secondary)
-                    Button(model.recordingShortcut == true ? "Press shortcut…" : "Record Shortcut") { model.beginShortcutRecording(meeting: true) }
-                }
-                if model.recordingShortcut != nil { Button("Cancel Recording") { model.stopShortcutRecording() } }
-                Toggle("Also use Right Control for microphone", isOn: $model.shortcuts.rightControl)
-                HStack {
-                    Button("Save Shortcuts") { model.saveShortcuts() }
-                    Button("Restore Defaults") { model.shortcuts = .defaults; model.saveShortcuts() }
-                }
-                Text("Hold the shortcut to record, then release its main key to paste. Function keys may need Fn/🌐 on a MacBook. Choose combinations unused by your other apps.").font(.caption).foregroundStyle(.secondary)
-                if !model.shortcutMessage.isEmpty { Text(model.shortcutMessage).font(.caption) }
-            }
-            Section {
-                Picker("Transcription", selection: Binding(get: { model.provider }, set: { model.chooseProvider($0) })) {
-                    Text("Whisper (local)").tag(SettingsFile.TranscriptionProvider.whisper)
-                    Text("GPT Live Transcribe (OpenAI)").tag(SettingsFile.TranscriptionProvider.openai)
-                }
-                Text("Restart Voice Type after changing the transcription provider.").font(.caption).foregroundStyle(.secondary)
-                if model.provider == .openai {
-                    Text("Uploads audio to OpenAI after you release the key. Requires internet and a paid OpenAI API account. Live previews are unavailable.").font(.caption)
-                    if model.hasSavedAPIKey == true {
-                        Text("API key saved in Keychain. Validity not checked.").font(.caption)
-                    } else if model.hasSavedAPIKey == false {
-                        Text("No API key saved. Add your key to use OpenAI transcription.").font(.caption)
-                    } else {
-                        Text("Could not check Keychain for a saved key.").font(.caption)
-                    }
-                    SecureField(model.hasSavedAPIKey == true ? "Replacement OpenAI API key" : "Enter your OpenAI API key", text: $model.apiKey)
-                    HStack {
-                        Button(model.hasSavedAPIKey == true ? "Replace API Key" : "Save API Key") { model.saveAPIKey() }
-                            .disabled(model.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if model.hasSavedAPIKey == true {
-                            Button("Remove Saved Key") { model.removeAPIKey() }
-                        }
-                    }
-                    if !model.keyMessage.isEmpty { Text(model.keyMessage).font(.caption) }
-                }
-            }
-            Section {
-                Text("Hold your meeting audio shortcut to transcribe. Release to paste into the text box you focused before pressing it.").font(.caption)
-                Picker("Meeting audio source", selection: Binding(get: { model.meetingApp }, set: { model.chooseMeetingApp($0) })) {
+                Picker("Source", selection: Binding(get: { model.meetingApp }, set: model.chooseMeetingApp)) {
                     ForEach(model.meetingApps) { Text($0.title).tag($0.id) }
                 }
                 HStack {
                     Button("Refresh Apps") { model.refreshMeetingApps() }
-                    Button("System Audio Permission") { model.openSystemAudioSettings() }
+                    Spacer()
+                    Button("System Audio Settings…") { model.openSystemAudioSettings() }
                 }
-                Text("You keep hearing playback normally. macOS asks for System Audio Recording permission the first time. Browser capture may include other tabs. The selected transcription provider also handles meeting audio.").font(.caption).foregroundStyle(.secondary)
+            } header: { Text("Meeting audio") } footer: {
+                Text("Hold \(model.savedShortcuts.meeting.title) to transcribe playback. All system audio includes notifications. A browser can include other tabs.")
             }
             Section {
-                Toggle(isOn: Binding(get: { model.keepRecordings }, set: { model.setKeepRecordings($0) })) {
-                    HStack(spacing: 4) {
-                        Text("Keep recordings")
-                        InfoButton(text: "Keeps each dictation's audio on this Mac for 30 days, for History's play button and Fix it. It's also written to disk while you talk, so a crash can't lose it.")
-                    }
+                Toggle("Save new dictations in History", isOn: Binding(get: { model.savesHistory }, set: model.setHistory))
+                if model.savesHistory {
+                    Toggle("Keep audio for 30 days", isOn: Binding(get: { model.keepRecordings }, set: model.setKeepRecordings))
                 }
-                Toggle(isOn: Binding(get: { model.drawOnScreen }, set: { model.setDrawOnScreen($0) })) {
-                    HStack(spacing: 4) {
-                        Text("Draw on screen")
-                        InfoButton(text: "While holding the key, drag or click to mark the screen. A screenshot of each window you marked is pasted after the words, with [1], [2] where you drew.")
+                if !model.storageError.isEmpty { Text(model.storageError) }
+                Toggle("Draw on screen", isOn: Binding(get: { model.drawOnScreen }, set: model.setDrawOnScreen))
+                if model.drawOnScreen {
+                    Picker("Marker timing", selection: Binding(get: { model.accurateMarkers }, set: model.setAccurateMarkers)) {
+                        Text("Accurate").tag(true)
+                        Text("Rough").tag(false)
                     }
+                    .pickerStyle(.segmented)
+                    .help("Accurate timing uses about 1 GB of extra memory for five minutes after drawing.")
                 }
-                Picker(selection: Binding(get: { model.accurateMarkers }, set: { model.setAccurateMarkers($0) })) {
-                    Text("Accurate").tag(true)
-                    Text("Rough").tag(false)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Marker timing")
-                        InfoButton(text: "Accurate puts [1] after the word you were saying as you drew, using a second copy of the speech model (about 1 GB) while you draw and for 5 minutes after. Rough uses no extra memory, but the markers can land a few words out.")
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(!model.drawOnScreen)
+            } header: { Text("Storage and drawing") } footer: {
+                Text("Turning off History stops saving new text and audio. Drawing saves marked screenshots separately for 7 days.")
             }
             Section {
                 HStack {
-                    Button("Open Log") { model.openLog() }
                     Button("Open Data Folder") { model.openDataFolder() }
+                    Button("Open Log") { model.openLog() }
                     Spacer()
-                    Button("Restart...") { confirmRestart = true }
+                    Button("Restart…") { confirmRestart = true }
+                }
+            } footer: {
+                Text("Voice Type Native \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")")
+            }
+        }
+        .confirmationDialog("Restart Voice Type Native?", isPresented: $confirmRestart) {
+            Button("Restart") { model.restart() }
+        } message: { Text("Voice Type will finish the current dictation first.") }
+    }
+}
+
+private struct ShortcutSettings: View {
+    @ObservedObject var model: SettingsModel
+    @State private var reset = false
+
+    var body: some View {
+        Form {
+            Section {
+                shortcut("Microphone", meeting: false)
+                shortcut("Meeting audio", meeting: true)
+                Toggle("Also use Right Control for microphone", isOn: $model.shortcuts.rightControl)
+            } header: { Text("Hold to record, release to paste") }
+            footer: { Text("Use a function key or combine a key with Command, Option or Control. On a MacBook you may need Fn with a function key.") }
+            Section {
+                if model.recordingShortcut != nil {
+                    Button("Cancel Recording") { model.stopShortcutRecording() }
+                } else {
+                    HStack {
+                        Button("Restore Defaults…") { reset = true }
+                        Spacer()
+                        if model.shortcuts != model.savedShortcuts {
+                            Button("Revert") { model.shortcuts = model.savedShortcuts; model.shortcutMessage = "" }
+                            Button("Save Shortcuts") { model.saveShortcuts() }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+                if !model.shortcutMessage.isEmpty { Text(model.shortcutMessage) }
+                if model.shortcuts != model.savedShortcuts {
+                    Label("Unsaved changes. Current keys are \(model.savedShortcuts.microphoneTitle) and \(model.savedShortcuts.meeting.title).", systemImage: "info.circle")
                 }
             }
         }
-        .formStyle(.grouped)
-        .confirmationDialog("Restart Voice Type Native?", isPresented: $confirmRestart) {
-            Button("Restart") { model.restart() }
-        } message: {
-            Text("It reloads the speech model, which takes a few seconds. A dictation in progress finishes first.")
+        .confirmationDialog("Restore default shortcuts?", isPresented: $reset) {
+            Button("Use F12, Right Control and F11") { model.shortcuts = .defaults; model.saveShortcuts() }
         }
+    }
+
+    private func shortcut(_ title: String, meeting: Bool) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(meeting ? model.shortcuts.meeting.title : model.shortcuts.microphone.title)
+                .monospaced().padding(.horizontal, 7).padding(.vertical, 3)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+            Button(model.recordingShortcut == meeting ? "Listening…" : "Record Shortcut") { model.beginShortcutRecording(meeting: meeting) }
+                .disabled(model.recordingShortcut != nil)
+                .accessibilityLabel(model.recordingShortcut == meeting ? "Listening for \(title) shortcut" : "Record \(title) shortcut")
+        }
+    }
+}
+
+private struct TranscriptionSettings: View {
+    @ObservedObject var model: SettingsModel
+    @State private var confirmUpload = false
+    @State private var confirmRemoval = false
+
+    var body: some View {
+        Form {
+            Section {
+                Label("Active now · \(model.activeEngine.title)", systemImage: model.activeEngine.provider == .openai ? "cloud" : "desktopcomputer")
+                    .fontWeight(.medium)
+                Picker("Provider", selection: $model.selection.provider) {
+                    Text("Whisper on this Mac").tag(SettingsFile.TranscriptionProvider.whisper)
+                    Text("OpenAI (optional)").tag(SettingsFile.TranscriptionProvider.openai)
+                }
+                Picker("Spoken language", selection: $model.selection.language) {
+                    ForEach(DictationLanguage.allCases, id: \.self) { language in
+                        if language != .bilingual || model.selection.provider == .openai {
+                            Text(language.title).tag(language)
+                        }
+                    }
+                }
+            } footer: {
+                if model.selection.provider == .whisper {
+                    Text("Whisper large-v3-turbo runs offline on Apple Silicon with live previews. Automatic detection chooses one language per clip. Live previews pause if your Mac gets too hot.")
+                } else {
+                    Text("GPT Live Transcribe sends microphone or meeting audio and vocabulary to OpenAI after release. Requires internet and a paid API account. No live preview. History and recovery stay local.")
+                }
+            }
+            if model.selection.provider == .openai { keySection }
+            if model.missingModel && model.selection.provider == .whisper {
+                Section("Restore Whisper") {
+                    Text("Run the installer again or put ggml-large-v3-turbo-q8_0.bin in the models folder inside the data folder. Voice Type retries automatically.")
+                    Button("Open Data Folder") { model.openDataFolder() }
+                }
+            }
+            if model.selection != model.activeEngine {
+                Section {
+                    HStack {
+                        Button("Revert") { model.selection = model.activeEngine }
+                        Spacer()
+                        Button(model.selection.provider == .openai ? "Enable OpenAI…" : "Apply and Restart") {
+                            if model.selection.provider == .openai { confirmUpload = true } else { model.applyEngine() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.selection.provider == .openai && (model.hasSavedAPIKey != true || !model.apiKey.isEmpty))
+                    }
+                    if !model.applyError.isEmpty { Text(model.applyError) }
+                } footer: {
+                    Text("Changes take effect after restart. Voice Type finishes any current dictation first.")
+                }
+            }
+        }
+        .disabled(model.applying)
+        .onChange(of: model.selection.provider) {
+            if model.selection.provider == .whisper && model.selection.language == .bilingual { model.selection.language = .automatic }
+            model.apiKey = ""
+            model.keyMessage = ""
+        }
+        .confirmationDialog("Send dictation audio to OpenAI?", isPresented: $confirmUpload, titleVisibility: .visible) {
+            Button("Enable OpenAI and Restart") { model.applyEngine() }
+        } message: {
+            Text("Future microphone and meeting clips and your vocabulary will be sent to OpenAI for paid transcription. You can switch back to Whisper at any time.")
+        }
+    }
+
+    private var keySection: some View {
+        Section("OpenAI API key") {
+            if model.hasSavedAPIKey == true { Label("Saved in Keychain · Unverified", systemImage: "key") }
+            else if model.hasSavedAPIKey == false { Text("No key saved") }
+            else { Text("Couldn’t check Keychain") }
+            SecureField("API key", text: $model.apiKey, prompt: Text("Enter a key"))
+            HStack {
+                Button(model.hasSavedAPIKey == true ? "Replace Key" : "Save API Key") { model.saveAPIKey() }
+                    .disabled(model.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if model.hasSavedAPIKey == true {
+                    Button("Remove Key…", role: .destructive) { confirmRemoval = true }
+                }
+            }
+            if !model.keyMessage.isEmpty { Text(model.keyMessage).font(.callout) }
+        }
+        .onAppear { model.refreshAPIKeyStatus() }
+        .confirmationDialog("Remove the saved API key?", isPresented: $confirmRemoval, titleVisibility: .visible) {
+            Button("Remove Key", role: .destructive) { model.removeAPIKey() }
+        } message: { Text("OpenAI dictation will need another key. Local Whisper works without a key.") }
     }
 }
 
@@ -499,28 +696,39 @@ private struct WordSettings: View {
     @FocusState private var focused: UUID?
     @State private var newWord = ""
 
+    private func addWord() {
+        model.addWord(newWord)
+        newWord = ""
+    }
+
     var body: some View {
         Form {
             Section {
-                FlowLayout(spacing: 6) {
-                    ForEach(model.words) { word in
-                        WordChip(text: word.text) { model.removeWord(word.id) }
+                if !model.words.isEmpty {
+                    FlowLayout(spacing: 6) {
+                        ForEach(model.words) { word in
+                            WordChip(text: word.text) { model.removeWord(word.id) }
+                        }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
-                TextField("Add a word", text: $newWord, prompt: Text("Add a word or name"))
-                    .labelsHidden()
-                    .onSubmit {
-                        model.addWord(newWord)
-                        newWord = ""
-                    }
+                HStack {
+                    TextField("Add a word", text: $newWord, prompt: Text("Add a word or name"))
+                        .labelsHidden()
+                        .onSubmit { addWord() }
+                    Button("Add") { addWord() }.disabled(PythonText.strip(newWord).isEmpty)
+                }
             } header: {
                 HStack(spacing: 4) {
                     Text("Words to listen for")
-                    InfoButton(text: "Whisper is told to expect these, so names and jargon come out spelled your way. Used from the next dictation.")
+                    InfoButton(text: "These names and terms help the active model recognize your vocabulary. Changes apply to the next dictation.")
                 }
             }
             Section {
+                if model.corrections.isEmpty {
+                    Text("Replace a phrase after transcription. For example, change “voice type” to “Voice Type”.")
+                        .foregroundStyle(.secondary)
+                }
                 ForEach($model.corrections) { $row in
                     HStack {
                         TextField("Heard", text: $row.heard, prompt: Text("Heard"))
@@ -554,10 +762,11 @@ private struct WordChip: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Text(text)
+            Text(text).lineLimit(1).truncationMode(.middle).help(text)
             Button(action: remove) { Image(systemName: "xmark").font(.caption2.weight(.semibold)) }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
+                .accessibilityLabel("Remove \(text)")
                 .help("Remove \(text)")
         }
         .padding(.leading, 9)
@@ -582,7 +791,7 @@ private struct FlowLayout: Layout {
         for row in arrange(width: bounds.width, subviews: subviews) {
             var x = bounds.minX
             for index in row.items {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = subviews[index].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
                 subviews[index].place(at: CGPoint(x: x, y: bounds.minY + row.y), proposal: ProposedViewSize(size))
                 x += size.width + spacing
             }
@@ -600,7 +809,7 @@ private struct FlowLayout: Layout {
         var rows: [Row] = []
         var row = Row()
         for (index, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(ProposedViewSize(width: width.isFinite ? width : nil, height: nil))
             if !row.items.isEmpty && row.width + spacing + size.width > width {
                 rows.append(row)
                 row = Row(y: row.y + row.height + spacing)
@@ -621,7 +830,8 @@ private struct RemoveButton: View {
         Button(action: action) { Image(systemName: "minus.circle") }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
-            .help("Remove")
+            .accessibilityLabel("Remove correction")
+            .help("Remove correction")
     }
 }
 
@@ -630,28 +840,50 @@ private struct PermissionSettings: View {
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let required = model.permissions.filter { $0.permission.isRequired }
+        let count = required.filter(\.satisfied).count
         Form {
             Section {
-                Text("Microphone dictation needs Accessibility, Input Monitoring and Microphone. Screen Recording is optional and only used for drawing screenshots.").font(.caption).foregroundStyle(.secondary)
-                Text("If Voice Type is missing from Input Monitoring, click Allow Input Monitoring here. If macOS still does not list it, use + in System Settings and select Voice Type Native from your Applications folder.").font(.caption).foregroundStyle(.secondary)
-                ForEach(model.permissions) { row in
-                    HStack(spacing: 8) {
-                        Image(systemName: row.satisfied ? "checkmark.circle" : "exclamationmark.circle.fill")
-                            .foregroundStyle(row.satisfied ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
-                        Text(row.permission.title + (row.permission.isRequired ? "" : " (optional)"))
-                        InfoButton(text: row.permission.why)
-                        Spacer()
-                        if row.state == "allowed" {
-                            Text(row.stateText).foregroundStyle(.secondary)
-                        } else {
-                            if row.state == "ask" { Text(row.stateText).foregroundStyle(.secondary) }
-                            Button(row.buttonTitle) { model.grant(row.permission) }
-                        }
-                    }
+                ForEach(required) { permissionRow($0) }
+            } header: {
+                Text(count == required.count ? "All required permissions granted" : "Set up dictation · \(count) of \(required.count) granted")
+            } footer: {
+                if count == required.count {
+                    Text("Focus a text field, hold \(model.savedShortcuts.microphoneTitle), speak and release to paste.")
+                } else {
+                    Text("Switch on Voice Type Native in System Settings. If it’s missing, use + to add it from your Applications folder.")
                 }
             }
+            Section {
+                ForEach(model.permissions.filter { !$0.permission.isRequired }) { permissionRow($0) }
+                HStack {
+                    Label("Meeting audio", systemImage: "speaker.wave.2")
+                    Spacer()
+                    Button("Open System Settings") { model.openSystemAudioSettings() }
+                }
+            } header: { Text("Optional") } footer: {
+                Text("macOS asks for System Audio Recording on first use. Restart Voice Type after enabling Screen Recording for drawing.")
+            }
         }
-        .formStyle(.grouped)
         .onReceive(tick) { _ in model.refreshPermissions() }
+    }
+
+    private func permissionRow(_ row: SettingsModel.PermissionRow) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: row.state == "allowed" ? "checkmark.circle.fill" : row.permission.isRequired ? "exclamationmark.circle" : "circle")
+                .foregroundStyle(row.state == "allowed" ? Color.green : row.permission.isRequired ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.permission.title).fontWeight(.medium)
+                Text(row.permission.why).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if row.state == "allowed" {
+                Text(row.stateText).foregroundStyle(.secondary)
+            } else {
+                Button(row.buttonTitle) { model.grant(row.permission) }
+                    .accessibilityLabel("\(row.permission.title), \(row.stateText). \(row.buttonTitle)")
+            }
+        }
     }
 }

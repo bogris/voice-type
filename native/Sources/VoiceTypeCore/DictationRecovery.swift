@@ -36,15 +36,17 @@ public final class DictationRecovery: @unchecked Sendable {
     private let archive: RecordingArchive
     private let history: TranscriptionHistory
     private let transcriber: Transcribing
+    private let makeLocalEngine: (() throws -> DictationEngine)?
     private let log: (String) -> Void
     private let clock: () -> Date
     private let timeZone: TimeZone
 
     public init(archive: RecordingArchive, history: TranscriptionHistory, transcriber: Transcribing,
-                log: @escaping (String) -> Void, clock: @escaping () -> Date = Date.init, timeZone: TimeZone = .current) {
+                makeLocalEngine: (() throws -> DictationEngine)? = nil, log: @escaping (String) -> Void, clock: @escaping () -> Date = Date.init, timeZone: TimeZone = .current) {
         self.archive = archive
         self.history = history
         self.transcriber = transcriber
+        self.makeLocalEngine = makeLocalEngine
         self.log = log
         self.clock = clock
         self.timeZone = timeZone
@@ -158,7 +160,7 @@ public final class DictationRecovery: @unchecked Sendable {
             do { try history.append(text, mode: Finaliser.mode, createdAt: said.localISOFormatSeconds(timeZone: timeZone)) } catch {
                 log("Transcription history save failed: \(error.localizedDescription)")
             }
-            log(String(format: "Recovered a %.1fs dictation: %@", levels.durationSec, pythonRepr(text)))
+            log(String(format: "Recovered a %.1fs dictation.", levels.durationSec))
         } else {
             log(String(format: "Recovered a %.1fs dictation, but there was nothing to type.", levels.durationSec))
         }
@@ -182,15 +184,22 @@ public final class DictationRecovery: @unchecked Sendable {
         // A near-silent clip's "Thank you." is still what Whisper heard, which is the point here.
         let text = result.text.isEmpty ? settings.dictation.corrections.apply(result.rawTranscript ?? "") : result.text
         try archive.update(id, [("retranscribed_text", .string(text))])
-        log(String(format: "Transcribed %@ again: %@", id, pythonRepr(text)))
+        log("Transcribed \(id) again.")
         return text
     }
 
     private func transcribe(_ samples: [Float], levels: AudioLevels, settings: SettingsFile) throws -> DictationResult {
         let dictation = settings.dictation
-        return try transcriber.run { engine, tokens in
-            try DictationPipeline(engine: engine, settings: dictation,
-                                  options: TranscribeOptions(promptTokens: tokens(dictation.vocabularyPrompt)))
+        // Archived audio never leaves the Mac. Reuse the loaded Whisper context, or
+        // create a temporary one on the inference thread if live dictation uses OpenAI.
+        return try transcriber.run { [makeLocalEngine] active, tokens in
+            guard let engine = try active.isLocal ? active : makeLocalEngine?(), engine.isLocal else {
+                throw EngineNotReady()
+            }
+            let prompt = dictation.vocabularyPrompt
+            let ids = active.isLocal ? tokens(prompt) : engine.promptTokens(for: prompt)
+            return try DictationPipeline(engine: engine, settings: dictation,
+                                  options: TranscribeOptions(promptTokens: ids))
                 .transcribe(samples, levels: levels)
         }
     }

@@ -20,7 +20,7 @@ let usage = """
     running the app (these never need the app to be working):
       status                  what Voice Type Native is doing
       show [WINDOW]           open a window in the running app: settings (default),
-                              words, permissions or history
+                              shortcuts, transcription, words, permissions or history
       restart                 restart Voice Type Native once it's idle (or start it if
                               it isn't running), and wait until it's ready again
                               (--force restarts straight away)

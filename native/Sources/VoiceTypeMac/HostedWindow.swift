@@ -30,8 +30,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
             window.contentMinSize = minSize
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.contentViewController = NSHostingController(rootView: makeView())
-            window.setContentSize(size)
+            Self.install(makeView(), in: window, size: size)
             // Remembers where it was put, and opens in the middle the first time.
             if !window.setFrameUsingName(autosaveName) { window.center() }
             window.setFrameAutosaveName(autosaveName)
@@ -40,6 +39,17 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         // A menu bar app isn't active by itself, and its window wouldn't take typing until it is.
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Share the same SwiftUI navigation, toolbar and title integration with snapshots.
+    static func install(_ view: AnyView, in window: NSWindow, size: NSSize) {
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
+        let host = NSHostingController(rootView: view)
+        host.sceneBridgingOptions = .all
+        host.sizingOptions = []
+        window.contentViewController = host
+        window.setContentSize(size)
     }
 
     func close() { window?.close() }
@@ -63,6 +73,8 @@ struct InfoButton: View {
             Image(systemName: "info.circle").foregroundStyle(.secondary)
         }
         .buttonStyle(.borderless)
+        .accessibilityLabel("More information")
+        .accessibilityHint(text)
         .help(text)
         .popover(isPresented: $shown, arrowEdge: .trailing) {
             Text(text)

@@ -244,6 +244,24 @@ struct RecoveryTests {
         #expect(partialFiles(h.directory.appendingPathComponent("recordings")).isEmpty)
     }
 
+    @Test func archivedAudioNeverUsesTheCloudEngine() throws {
+        let dir = try temporaryDirectory("local-history")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = RecordingArchive(directory: dir.appendingPathComponent("recordings"))
+        let id = try archive.save(speech(1), sampleRate: sampleRate, metadata: [])
+        let remote = ScriptedEngine(["Remote"])
+        remote.isLocal = false
+        let local = ScriptedEngine(["Local"])
+        let recovery = DictationRecovery(archive: archive, history: TranscriptionHistory(url: dir.appendingPathComponent("h.jsonl")),
+                                         transcriber: FakeTranscriber(remote), makeLocalEngine: { local }, log: { _ in })
+        let file = SettingsFile(url: dir, json: .object([]))
+        let pending = try #require(recovery.prepare(settings: file).first)
+        #expect(recovery.recover(pending, settings: file)?.text == "Local")
+        #expect(try recovery.retranscribe(id, settings: file) == "Local")
+        #expect(remote.finals.isEmpty)
+        #expect(local.finals.count == 2)
+    }
+
     @Test func transcribeAgainSkipsTheGatesAndKeepsTheTypedTextAlone() throws {
         let h = try ControllerHarness(recovery: true)
         h.startAndBecomeReady()
@@ -261,6 +279,16 @@ struct RecoveryTests {
 }
 
 struct DictationHistoryTests {
+    @Test func failedHistoryRetainsReasonAndSearchIncludesSecondPass() throws {
+        var item = try #require(DictationHistory.item(from: ["id": "test", "created_at": "2026-10-10T10:00:00+00:00",
+            "status": "transcription_error", "error": "Check connection"], directory: URL(fileURLWithPath: "/unused"), fileExists: { _ in false }))
+        #expect(item.failureReason == "Check connection")
+        item.text = "Original"
+        item.retranscribedText = "Bună ziua"
+        #expect(item.matches("ziua"))
+        #expect(item.bestText == "Original")
+    }
+
     @Test func mergesTheRecordingsWithLinesThatHaveNoRecording() throws {
         let dir = try temporaryDirectory("history")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -281,7 +309,8 @@ struct DictationHistoryTests {
         ].map { #"{"created_at": "\#($0.0)", "mode": "final_only", "text": "\#($0.1)"}"# }
         try (lines.joined(separator: "\n") + "\n").write(to: historyFile, atomically: true, encoding: .utf8)
 
-        let items = DictationHistory.load(recordings: recordings, historyFile: historyFile)
+        let items = DictationHistory.load(recordings: recordings, historyFile: historyFile, now: base)
+        #expect(DictationHistory.load(recordings: recordings, historyFile: historyFile, now: base.addingTimeInterval(32 * 86400)).isEmpty)
         #expect(items.map(\.bestText) == ["", "Hello there.", "Only in the history."])
         #expect(items.map(\.outcome) == [.nothingTyped, .typed, .typed])
         #expect(items[1].recordingID == typed)
@@ -292,6 +321,35 @@ struct DictationHistoryTests {
         #expect(items[2].audioURL == nil)
         // Reading never rewrites the history file.
         #expect(try String(contentsOf: historyFile, encoding: .utf8) == lines.joined(separator: "\n") + "\n")
+    }
+
+    @Test func deletingOneDictationAlsoRemovesItsLabelButKeepsRepeatedTextAndForeignFiles() throws {
+        let dir = try temporaryDirectory("delete-history")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = RecordingArchive(directory: dir.appendingPathComponent("recordings"))
+        let history = TranscriptionHistory(url: dir.appendingPathComponent("history.jsonl"))
+        let labels = dir.appendingPathComponent("labelled")
+        let id = try archive.save(speech(1), sampleRate: sampleRate, metadata: [])
+        try archive.update(id, [("status", .string("completed")), ("text", .string("Hi"))])
+        try DictationLabels.save("Hello", for: id, archive: archive, labelled: labels)
+        try history.append("Hi", mode: "final_only")
+        try history.append("Hi", mode: "final_only", createdAt: Timestamp(Date().addingTimeInterval(-600)).utcISOFormat)
+        let item = try #require(DictationHistory.load(recordings: archive.directory, historyFile: history.url).first)
+        try DictationHistory.delete(item, archive: archive, history: history, labelled: labels)
+        #expect(try history.load().count == 1)
+        #expect(archive.entry(id) == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: labels.path).isEmpty)
+        let foreign = labels.appendingPathComponent("other.wav")
+        try Data().write(to: foreign)
+        let previous = archive.directory.appendingPathComponent(id + RecordingSpool.suffix)
+        let active = archive.directory.appendingPathComponent(Timestamp(Date().addingTimeInterval(60)).recordingIDPrefix + "_" + String(repeating: "a", count: 32) + RecordingSpool.suffix)
+        try Data().write(to: previous)
+        try Data().write(to: active)
+        try DictationHistory.delete(nil, archive: archive, history: history, labelled: labels, launchedAt: Date())
+        #expect(!FileManager.default.fileExists(atPath: previous.path))
+        #expect(FileManager.default.fileExists(atPath: active.path))
+        #expect(try history.load().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: foreign.path))
     }
 
     @Test func aFixAndATranscribeAgainShowInsteadOfTheTypedText() {
@@ -444,7 +502,7 @@ struct CapCountdownTests {
         // Not while it isn't recording.
         pill.showProcessing("")
         pill.showSecondsLeft(3)
-        #expect(surface.presented.last?.label == " ...")
+        #expect(surface.presented.last?.label == " Transcribing")
     }
 }
 

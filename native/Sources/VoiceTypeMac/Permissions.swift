@@ -25,11 +25,11 @@ enum Permission: String, CaseIterable {
 
     var why: String {
         switch self {
-        case .accessibility: return "Uses your shortcuts for push-to-talk, presses Cmd+V and checks a text box has focus."
-        case .inputMonitoring: return "Sees your dictation shortcuts while another app is in front."
+        case .accessibility: return "Checks the focused field and pastes your words."
+        case .inputMonitoring: return "Detects your shortcuts in other apps."
         case .microphone: return "Hears you while the key is down."
         case .pasteFromOtherApps: return "Copies what's on your clipboard before pasting, so it can put it back."
-        case .screenRecording: return "Optional: screenshots the window you draw on while holding the microphone shortcut. Not needed for microphone dictation or audio-only meeting capture."
+        case .screenRecording: return "Saves marked windows or the area around a desktop mark."
         }
     }
 
